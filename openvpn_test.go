@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -306,6 +308,47 @@ func TestVPNGateFailureMemory(t *testing.T) {
 	}
 }
 
+// TestVPNGatePinBypassesFailureMemory pins the rule that an explicit pin is
+// always tried first even right after a failure: the memory serves auto
+// selection and must never silently replace the user's choice (the "I pinned
+// X but it connected through Y" report).
+func TestVPNGatePinBypassesFailureMemory(t *testing.T) {
+	t.Setenv("WARP_CLIENT_HOME", t.TempDir())
+	nodes := []vpnGateNode{
+		{IP: "203.0.113.41", Port: 443, Proto: "tcp", Profile: "p", CountryShort: "JP", Class: "residential", LatencyMS: 10},
+		{IP: "203.0.113.42", Port: 443, Proto: "tcp", Profile: "p", CountryShort: "JP", Class: "residential", LatencyMS: 20},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	markVPNGateFailed(nodes[0].id())
+	got := vpnGateCandidates(ctx, nodes, "JP", nodes[0].id(), 24)
+	if len(got) != 2 || got[0].id() != nodes[0].id() {
+		t.Fatalf("pinned relay must stay first despite the failure memory: %+v", got)
+	}
+	// Auto selection still skips the failed relay.
+	got = vpnGateCandidates(ctx, nodes, "JP", "", 24)
+	if len(got) != 1 || got[0].id() != nodes[1].id() {
+		t.Fatalf("auto mode must still skip the failed relay: %+v", got)
+	}
+}
+
+// TestAuthRejectError pins the classification the connect loop relies on: an
+// AUTH_FAILED rejection is its own type (so the loop drops the relay on every
+// base at once) and is not a local core error (which would abort the run).
+func TestAuthRejectError(t *testing.T) {
+	err := fmt.Errorf("wrap: %w", &authRejectError{reason: "AUTH_FAILED"})
+	var auth *authRejectError
+	if !errors.As(err, &auth) || auth.reason != "AUTH_FAILED" {
+		t.Fatalf("errors.As lost the auth rejection: %v", err)
+	}
+	if localCoreError(err) {
+		t.Fatal("auth rejection must not be treated as a local core error")
+	}
+	if !strings.Contains(err.Error(), "AUTH_FAILED") {
+		t.Fatalf("message lost the reason: %v", err)
+	}
+}
+
 func TestPreferLastGoodVPNGate(t *testing.T) {
 	t.Setenv("WARP_CLIENT_HOME", t.TempDir())
 	nodes := []vpnGateNode{
@@ -486,5 +529,24 @@ func TestOpenVPNRender(t *testing.T) {
 	}
 	if err := core.TestConfig(bin, t.TempDir(), out); err != nil {
 		t.Fatalf("mihomo rejects the rendered config: %v\n%s", err, yaml)
+	}
+}
+
+// TestOpenVPNProvenWindowIsShorter pins the adaptive handshake window: once some
+// candidate has answered definitively, a silent relay is dead rather than slow,
+// so the remaining candidates must not spend the full window each.
+//
+// Measured 2026-12-10: successful handshakes took 2-5s and AUTH_FAILED came back
+// in 3-4s, while two silent relays burned 31s and 32s each — 64 seconds of an
+// 84-second connect.
+func TestOpenVPNProvenWindowIsShorter(t *testing.T) {
+	if openvpnProvenWarmupWindow >= openvpnWarmupWindow {
+		t.Fatalf("proven window %v must be shorter than the default %v",
+			openvpnProvenWarmupWindow, openvpnWarmupWindow)
+	}
+	// It still has to cover a genuinely slow cold handshake on the first
+	// candidate, which is why only later candidates use it.
+	if openvpnProvenWarmupWindow < 10*time.Second {
+		t.Fatalf("proven window %v is too short to complete a real handshake", openvpnProvenWarmupWindow)
 	}
 }

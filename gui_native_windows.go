@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net"
 	"net/http"
@@ -20,7 +21,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -44,7 +44,7 @@ const guiNativeAvailable = true
 // related instead of hand-sized.
 type fonts struct {
 	f8, f9, f10, f10b, f11b, f12b, f12, f13, f13b, f15, f15b, f16b, f17b, f18b, f22b, f25b, f30b *walk.Font
-	fmono                                                                                        *walk.Font
+	fmono, fmonoL                                                                                *walk.Font
 }
 
 // fontSpec is one face of the ramp: where to store it, its family and its size
@@ -83,13 +83,32 @@ type natModel struct {
 	vpnPoolBusy  bool
 	vpnPoolNote  string
 	vpnScroll    int  // vpnregion popup scroll (rows)
+	regionScroll int  // Psiphon region popup scroll (rows)
 	vpnProbeBusy bool // latency probe for the cached pool is in flight
 	vpnMeasured  bool // the current pool already carries measured latency
+	// Progress for the manual test, drawn under the picker header.
+	vpnProbeDone  int
+	vpnProbeTotal int
+	// vpnProbeOK / vpnProbeFail split the finished run so the result line says
+	// how many relays actually answered instead of only "12/12 completed",
+	// which read as success when every row had failed.
+	vpnProbeOK   int
+	vpnProbeFail int
+	// probeResults keeps this session's measured state per node ID. The pool
+	// slice is rebuilt on every refresh (which resets every row to 未检测), so
+	// results stored only on the nodes vanished from the list while the header
+	// still said "测试完成". Keyed by id, they survive a rebuild.
+	probeResults    map[string]probeResult
+	vpnProbeCurrent string
+	vpnProbeNote    string // scope: 全部 / 指定国家 / 指定节点
 
 	endpoints []cachedEndpoint
 	pin       string
 	scanFresh bool
 	scanAt    time.Time
+	// subTestAt is when the last subscription latency test finished; the mode
+	// page footer shows it as 上次测试 in subscription mode.
+	subTestAt time.Time
 
 	connecting bool
 	// cancelling is true between the cancel click and the pipeline returning:
@@ -106,6 +125,27 @@ type natModel struct {
 	samples   []int64
 	upRates   []int64 // live throughput samples, bytes/sec (upload)
 	downRates []int64 // live throughput samples, bytes/sec (download)
+	// Session byte totals and per-direction peaks for the home traffic card.
+	// Totals are the core's cumulative counters as of the latest poll; peaks are
+	// the largest rate sample seen this session. Both clear with the rate rings
+	// on disconnect.
+	sessionUp   int64
+	sessionDown int64
+	peakUp      int64
+	peakDown    int64
+	// trafficUp/trafficDown/trafficAt hold the previous cumulative counters and
+	// the time they were read, so the live rate can be derived as a difference.
+	// The core's per-event "up"/"down" is not a rate and must not be painted.
+	trafficUp   int64
+	trafficDown int64
+	trafficAt   time.Time
+	// shareBytes is the live per-category byte split from /connections, indexed
+	// by the shareCat* constants; shareTotal is their sum. A zero total hides
+	// the share panel rather than drawing a fabricated split.
+	shareBytes [5]int64
+	shareTotal int64
+	// homeNodeScroll is the home node dropdown's list offset, in rows.
+	homeNodeScroll int
 
 	// The machine's own coordinates, shown on the home tiles while no tunnel
 	// is up: the LAN address, and the public IP's country/city.
@@ -125,6 +165,11 @@ type natModel struct {
 	proxyBlocker   string // security suite detected while ProxyWarn is set (banner hint)
 	blockerChecked bool   // DetectProxyBlocker ran once (touched only by statusLoop)
 
+	// proxyLost means the session is up but the host proxy no longer points at
+	// our port (another client rewrote WinINET). Every browser then goes out
+	// directly, so the home page must stop saying 已连接.
+	proxyLost bool
+
 	hover  string
 	spin   int
 	scroll int // node list scroll (rows)
@@ -143,9 +188,18 @@ type natModel struct {
 	nodeFilter      string
 	nodeSort        string
 	nodeVisibleRows int
-	logTab          string
-	logScroll       int // run-log lines scrolled up from the newest; 0 follows live
-	logVisibleRows  int // rows the last run-log paint could show
+	// Subscription grid: rows that fit, and the largest scroll offset. The
+	// wheel uses these instead of the WARP endpoint count in mode B.
+	subVisibleRows int
+	subMaxScroll   int
+	// subTesting marks nodes whose latency test is in flight, so the list can
+	// animate 未检测 → 测试中(spinner) → 延迟. Nil when no test is running.
+	subTesting map[string]bool
+	// subMgrScroll is the subscription-manager popup's list offset, in rows.
+	subMgrScroll   int
+	logTab         string
+	logScroll      int // run-log lines scrolled up from the newest; 0 follows live
+	logVisibleRows int // rows the last run-log paint could show
 
 	// set is the persisted preference file, kept in the model so every page
 	// renders straight from it.
@@ -221,20 +275,29 @@ type natUI struct {
 
 	m *natModel
 
+	// lastHealAt paces the periodic stale-proxy sweep: the startup heal can be
+	// skipped while an orphan core still holds the port, and the orphan dies
+	// seconds later, so one check at launch is not enough.
+	lastHealAt time.Time
+
 	f  fonts
 	sp []spot
 	k  float64
 
-	// The design grid is 1080x700 and is scaled uniformly (u.k) into the client
-	// area: oy is the vertical letterbox offset in device pixels, and dw is the
-	// grid *width* in design units, which grows with a wide window so the cards
-	// take the extra space instead of leaving a blank strip on the right.
+	// The layout is adaptive: k is the display's DPI factor (times a shrink
+	// factor on short non-home pages), ox/oy stay zero, and dw/dh are the
+	// logical client width/height the breakpoints lay out against. dh excludes
+	// the caption band. winW is the DPI-only logical width (no page shrink), so
+	// the sidebar breakpoint does not drift when a short page is scaled down.
 	ox, oy int
-	dw     float64
+	dw, dh float64
+	winW   float64
 	// fonts is the ramp's construction table, and fontK the scale it was built
 	// for: paint rebuilds the whole ramp when the window scale drifts.
 	fonts []fontSpec
 	fontK float64
+
+	glowSpr map[string]*glowSprite
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -251,6 +314,24 @@ type natUI struct {
 	// racing on one cached verdict would let the slower (stale) answer win.
 	controlChecking atomic.Bool
 
+	// rescanBusy keeps a burst of clicks on the refresh button (or a click
+	// landing while the frame is redrawn) from starting several 1-2 minute
+	// scans at once. Each one re-registers, rewrites the endpoint cache and
+	// logs "重新扫描 WARP 端点" — four identical lines in one second were
+	// four concurrent scans, not one.
+	rescanBusy atomic.Bool
+
+	// subDelayBusy keeps only one subscription latency test in flight; each
+	// one starts its own temporary mihomo core.
+	subDelayBusy atomic.Bool
+	// subRefreshBusy keeps only one subscription re-fetch in flight: the
+	// refresh button re-downloads every remembered URL.
+	subRefreshBusy atomic.Bool
+	// probeCarrier is the WARP base the OpenVPN probe dials through, prepared
+	// once per run and cleared when it ends. Written before the probe workers
+	// start, read by them, never touched by the painter.
+	probeCarrier *probeCarrier
+
 	// ni is the tray icon. Closing the window hides it there instead of
 	// quitting, so the tunnel keeps running; the close is only allowed once
 	// u.quitting is set from the tray menu.
@@ -265,6 +346,18 @@ type natUI struct {
 	// the only way to scroll that page, which is what users complained about.
 	scrollDrag   bool
 	scrollGrabDY float64 // pointer offset inside the thumb, design units
+
+	// logDrag is the run-log scrollbar's grab state, same contract as the
+	// settings one: the thumb must be draggable, not wheel-only.
+	logDrag   bool
+	logGrabDY float64
+
+	// pageAnimAt stamps a page switch so paintShell can slide/fade the new page
+	// in; spinLoop keeps repainting until the transition window closes.
+	pageAnimAt time.Time
+	// ax/ay are the transient page-transition offset, in device pixels, added
+	// into sx/sy (and removed in ux/uy). Zero except mid-transition.
+	ax, ay int
 
 	// connectCancel stops the connect pipeline started by connectAsync. The
 	// button stays clickable while connecting, and that click has to do
@@ -286,13 +379,13 @@ func (u *natUI) s(v float64) int { return int(v*u.k + 0.5) }
 // used for an x or a y. Lengths go through s. sy also skips the caption band, so
 // every page can keep using 0 as its own top edge while the window draws its
 // buttons above it.
-func (u *natUI) sx(v float64) int { return u.ox + u.s(v) }
-func (u *natUI) sy(v float64) int { return u.oy + u.s(v+capH) }
+func (u *natUI) sx(v float64) int { return u.ox + u.ax + u.s(v) }
+func (u *natUI) sy(v float64) int { return u.oy + u.ay + u.s(v+capH) }
 
 // ux / uy are the inverse, for the few places that reason about a point the
 // canvas already drew (the sparkline column fill).
-func (u *natUI) ux(px int) float64 { return (float64(px) - float64(u.ox)) / u.k }
-func (u *natUI) uy(px int) float64 { return (float64(px) - float64(u.oy)) / u.k }
+func (u *natUI) ux(px int) float64 { return (float64(px) - float64(u.ox+u.ax)) / u.k }
+func (u *natUI) uy(px int) float64 { return (float64(px) - float64(u.oy+u.ay)) / u.k }
 
 func (u *natUI) r(x, y, w, h float64) walk.Rectangle {
 	return walk.Rectangle{X: u.sx(x), Y: u.sy(y), Width: u.s(w), Height: u.s(h)}
@@ -316,8 +409,17 @@ func (u *natUI) addSpot(id string, r walk.Rectangle, enabled bool) {
 
 func runNativeGUI(ctx context.Context, _ options) error {
 	redirectLogs()
+	// Restore a device identity left behind in a previous version's folder
+	// before anything reads it. Logging the source matters: a user who "never
+	// registered on this copy" needs to see that the account was carried over,
+	// and a user who really lost it needs to see that it was not.
+	if p, err := accountPath(); err == nil {
+		if src := adoptAccount(p); src != "" {
+			log.Printf("account: adopted %s -> %s", src, p)
+		}
+	}
+	logStartupDiagnostics()
 	enableDPIAwareness()
-
 	// Closing the window only hides it, so a second double-click would start a
 	// second client that fights this one for the mixed port and adds a second
 	// tray icon. One instance per desktop; a repeat launch just raises the
@@ -325,6 +427,19 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	if !claimSingleInstance() {
 		return nil
 	}
+	// We are the only instance, so a resolver guard record on disk belongs to a
+	// session that died without cleaning up. Put the adapters back before the
+	// user notices DNS behaving strangely. A second instance must not do this:
+	// it would undo the running session's guard on its way out.
+	restoreHostDNS()
+	// Same reasoning for the wintun adapters a crashed TUN session left behind.
+	// newTunDeviceName() mints a fresh name per connect to dodge the phantom
+	// device node such a crash leaves in the registry, which also means nothing
+	// ever opens the abandoned adapter again — they accumulate forever as
+	// 本地连接 N. Sweep them at startup, where we are the only instance and no
+	// session can be holding one open. Elevation-gated: pnputil needs it, and a
+	// non-elevated run must not try (it would just log a failure per device).
+	go reapStaleWintun()
 
 	mw, err := walk.NewMainWindow()
 	if err != nil {
@@ -347,16 +462,19 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	// centres it once the window knows its monitor.
 	dpi := windowDPI(uintptr(mw.Handle()))
 	if err := mw.SetClientSizePixels(walk.Size{
-		Width:  int(math.Round(designW * dpi / 96)),
-		Height: int(math.Round(designH * dpi / 96)),
+		Width:  int(math.Round(defaultW * dpi / 96)),
+		Height: int(math.Round(defaultH * dpi / 96)),
 	}); err != nil {
 		mw.Dispose()
 		return fmt.Errorf("set client size: %w", err)
 	}
-	// The layout is a uniformly scaled 1080x734 grid, so the floor can sit well
-	// under the design size: everything shrinks with it instead of clipping. The
-	// minimum keeps the design ratio, so a dragged window never letterboxes.
-	mw.SetMinMaxSizePixels(walk.Size{Width: 800, Height: 544}, walk.Size{})
+	// The pages are adaptive, so the floor is the smallest layout they support
+	// rather than a scaled copy of one fixed grid. WM_GETMINMAXINFO enforces the
+	// same floor in physical pixels during a drag.
+	mw.SetMinMaxSizePixels(walk.Size{
+		Width:  int(math.Round(minW * dpi / 96)),
+		Height: int(math.Round(minH * dpi / 96)),
+	}, walk.Size{})
 
 	u := &natUI{
 		mw:  mw,
@@ -400,29 +518,28 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	u.applyTheme()
 	u.applyLang()
 
-	// The reference mock uses one weight throughout: nothing is bold. Every
-	// face is therefore created with style 0 — the *b token names stay because
-	// the paint sites already pick the right role, they just no longer shout.
-	// Hierarchy comes from size and colour, exactly as in the mock.
+	// Hierarchy comes from size and colour; bold is reserved for values and
+	// titles. Nav and body text stay regular so small windows never look chunky.
 	u.fonts = []fontSpec{
-		{&u.f.f8, uiFont, 9, 0},    // caption / hint
-		{&u.f.f9, uiFont, 10, 0},   // label, list text
-		{&u.f.f10, uiFont, 11, 0},  // body
-		{&u.f.f10b, uiFont, 11, 0}, // body (same weight, by design)
-		{&u.f.f11b, uiFont, 11, 0}, // card title
-		{&u.f.f12b, uiFont, 12, 0}, // stat value, tab
-		{&u.f.f12, uiFont, 10, 0},  // small
-		{&u.f.f13, uiFont, 11, 0},  // sidebar status
-		{&u.f.f13b, uiFont, 12, 0}, // brand, button word
-		{&u.f.f15, uiFont, 12, 0},  // placeholder
-		{&u.f.f15b, uiFont, 15, 0}, // page title
-		{&u.f.f16b, uiFont, 13, 0}, // sidebar item
-		{&u.f.f17b, uiFont, 15, 0}, // big value (IP, rate, ms)
-		{&u.f.f18b, uiFont, 17, 0}, // display
-		{&u.f.f22b, uiFont, 18, 0}, // display, large
-		{&u.f.f25b, uiFont, 20, 0}, // hero
-		{&u.f.f30b, uiFont, 24, 0}, // hero, large
+		{&u.f.f8, uiFont, 9, 0},                // caption / hint
+		{&u.f.f9, uiFont, 10, 0},               // label, list text
+		{&u.f.f10, uiFont, 11, 0},              // body
+		{&u.f.f10b, uiFont, 11, walk.FontBold}, // body, emphasised
+		{&u.f.f11b, uiFont, 11, walk.FontBold}, // card title
+		{&u.f.f12b, uiFont, 12, walk.FontBold}, // stat value, tab
+		{&u.f.f12, uiFont, 10, 0},              // small
+		{&u.f.f13, uiFont, 11, 0},              // sidebar status
+		{&u.f.f13b, uiFont, 12, walk.FontBold}, // brand, button word
+		{&u.f.f15, uiFont, 15, 0},              // nav labels, regular weight
+		{&u.f.f15b, uiFont, 15, walk.FontBold}, // page title
+		{&u.f.f16b, uiFont, 13, walk.FontBold}, // sidebar item
+		{&u.f.f17b, uiFont, 15, walk.FontBold}, // big value (IP, rate, ms)
+		{&u.f.f18b, uiFont, 17, walk.FontBold}, // display
+		{&u.f.f22b, uiFont, 18, walk.FontBold}, // display, large
+		{&u.f.f25b, uiFont, 20, walk.FontBold}, // hero
+		{&u.f.f30b, uiFont, 24, walk.FontBold}, // hero, large
 		{&u.f.fmono, "Consolas", 10, 0},
+		{&u.f.fmonoL, "Consolas", 16, 0},
 	}
 	if err := u.rebuildFonts(1); err != nil {
 		mw.Dispose()
@@ -463,10 +580,15 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	cw.MouseWheel().Attach(func(x, y int, b walk.MouseButton) { u.onWheel(x, y, b) })
 
 	go u.statusLoop()
+	go u.shareLoop()
 	go u.spinLoop()
-	go u.probeCore()         // stats the core, asks it which protocols it can parse
-	u.reloadEndpoints(false) // fast cache read on the (main) GUI goroutine
-	u.refreshVPNGatePool()   // cached country list for the OpenVPN exit selector
+	go u.guardLogLoop()
+	go u.probeCore()          // stats the core, asks it which protocols it can parse
+	go u.startGeoAutoUpdate() // periodic ruleset refresh, silent unless it changes
+	u.reloadEndpoints(false)  // fast cache read on the (main) GUI goroutine
+	// Pool refresh and latency tests are MANUAL ONLY now. Startup only reads an
+	// already cached list: no network fetch, no TCP probe, no classification.
+	u.loadVPNGateCacheOnly()
 
 	// Closing the window parks it in the tray instead of quitting: the session
 	// keeps running, which is what a VPN client has to do. Only the tray menu's
@@ -489,14 +611,25 @@ func runNativeGUI(ctx context.Context, _ options) error {
 		}
 	})
 
-	mw.Show()
-	u.initTray()
-	// The window owns its top edge: no OS caption, no title text, only the three
-	// buttons the page paints. Done after Show, because creating/showing the form
-	// applies walk's own window styles.
-	u.stripCaptionBar()
+	// Place the window BEFORE it is ever painted.
+	//
+	// This used to run after mw.Show(), which is what the startup flicker was:
+	// the window appeared at walk's default size and position WITH a caption
+	// bar, and then three visible mutations followed in a row — strip the
+	// caption, resize to the design grid, move to the work-area centre. Each
+	// one repainted, so the user saw a window that jumped size, jumped
+	// position, and lost its title bar.
+	//
+	// Doing the geometry first means Show() is the only time the window becomes
+	// visible, and it is already the right size in the right place. The caption
+	// strip stays after Show on purpose: walk applies its own window styles when
+	// the form is shown, so removing WS_CAPTION earlier would be undone.
 	u.fitDesignWindow()
 	u.constrainWindowToWorkArea()
+
+	mw.Show()
+	u.initTray()
+	u.stripCaptionBar()
 	u.setWindowIcon()
 	u.invalidate()
 
@@ -530,6 +663,11 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	// preference file too, so closing the window is the last chance to record
 	// them for the next run.
 	u.persistSession()
+	// Drop the single-instance claim BEFORE the slow cleanup below. A successor
+	// started by relaunchElevated is waiting on exactly this mutex; the cleanup
+	// can take the full 10s timeout, and holding the claim through it is what
+	// made every elevation handoff look like "already running" and exit.
+	releaseSingleInstance()
 	// State on disk is the source of truth (the UI flag can lag a connect
 	// that just finished), so always run the disconnect cleanup: the system
 	// proxy must never outlive the window, and the elevated daemon (when in
@@ -546,10 +684,44 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	case <-done:
 	case <-time.After(10 * time.Second):
 	}
+	// Last line of defence, and it runs on both paths. runDisconnectCmd restores
+	// the snapshot, but that call can wedge (elevation prompt nobody answered,
+	// security software swallowing the write) and the state file can be missing
+	// entirely. A host proxy pointing at a port whose core just died is the
+	// single worst outcome of this program: the user closes it and every page
+	// times out until they find Windows' proxy settings. Clearing is idempotent
+	// and only touches the proxy when it names our port.
+	clearProxyIfOurs(u.m.set.MixedPort, core.DefaultMixedPort)
+	// Same last line of defence for the resolver half, and it is the one that
+	// bites hardest: the adapters are machine-wide, so a guard left behind
+	// breaks every program on the box, not just the browser. The disconnect
+	// above restores it on its normal path, but that path is exactly what the
+	// 10s timeout just abandoned — a wedged UAC prompt or a hung core kill
+	// skips it entirely, and this call is idempotent when it already ran.
+	restoreHostDNS()
+	// And the tunnel's own adapter: closing a wintun handle leaves the device
+	// installed (measured — Status=Disconnected, still listed in Network
+	// Connections), so a session that ends normally would still leave one
+	// behind. This is the first moment no tunnel can hold it open, which is
+	// why it belongs here and not earlier.
+	go reapOwnTunAdapters()
+	// And the cores themselves. runDisconnectCmd kills the recorded pid plus a
+	// sweep, but it runs under the 10s timeout above and that timeout is exactly
+	// what a wedged core kill hits. A dozen leftover mihomo processes is what
+	// the user sees in Task Manager after closing the window, and each one still
+	// holds its ports and its wintun handle — the "environment not cleaned up"
+	// report. KillStaleCores matches the image path, so it cannot touch another
+	// program's core.
+	if cDir, cerr := coreDir(); cerr == nil {
+		if n := core.KillStaleCores(core.CoreInDir(cDir)); n > 0 {
+			u.addLog(trf("已清理 %d 个残留核心进程", n), false)
+		}
+	}
 	// Hand health ownership back: this window's claim must not outlive it, or
 	// every other process would keep standing aside for an owner that left.
 	releaseHealthOwner(os.Getpid())
 	u.disposeFonts()
+	u.freeGlowSprites()
 	disposeLogo()
 	cw.Dispose()
 	mw.Dispose()
@@ -560,6 +732,23 @@ func runNativeGUI(ctx context.Context, _ options) error {
 // while nothing is listening on it. It is the startup half of the cleanup: the
 // exit path restores the proxy, and this catches the sessions that never reached
 // it (killed, crashed, or a restore that was blocked).
+// healProxyIfStale clears a host proxy that points at our port while nothing is
+// listening on it. Safe to call off the GUI thread; returns true when it
+// actually cleared something, so the caller can log it once.
+func healProxyIfStale(port int) bool {
+	if port <= 0 {
+		port = core.DefaultMixedPort
+	}
+	if !core.SystemProxyEnabledAt(port) {
+		return false
+	}
+	if conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 200*time.Millisecond); err == nil {
+		_ = conn.Close()
+		return false
+	}
+	return core.ClearSystemProxy() == nil
+}
+
 func (u *natUI) healStaleProxy() {
 	port := u.m.set.MixedPort
 	if port <= 0 {
@@ -568,14 +757,18 @@ func (u *natUI) healStaleProxy() {
 	if !core.SystemProxyEnabledAt(port) {
 		return
 	}
+	// A core left behind by a killed session still holds the port, so the
+	// liveness probe below would see a listener and keep a proxy that is about
+	// to die with the orphan. Sweep the orphans first — that is exactly the
+	// sequence behind "I closed it, reopened it, still no internet": the stale
+	// core answered the probe, the heal was skipped, then the watchdog killed
+	// the core and the proxy was left pointing at nothing.
+	if cDir, err := coreDir(); err == nil {
+		_ = core.KillStaleCores(core.CoreInDir(cDir))
+	}
 	// Only stale when nothing answers: a second instance or a live core would
 	// own this port, and clearing then would break a working session.
-	if conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 200*time.Millisecond); err == nil {
-		_ = conn.Close()
-		return
-	}
-	if err := core.ClearSystemProxy(); err != nil {
-		u.addLog(tr("清理残留的系统代理失败: ")+err.Error(), true)
+	if !healProxyIfStale(port) {
 		return
 	}
 	u.addLog(trf("已清理上次退出残留的系统代理（127.0.0.1:%d）", port), false)
@@ -642,10 +835,31 @@ func (u *natUI) scaleFonts(zoom float64) {
 	}
 }
 
+// syncPanics counts recovered callback panics so a broken worker reports once
+// instead of flooding the panel.
+var syncPanics int
+
 func (u *natUI) sync(f func()) {
-	if u.cw != nil {
-		u.mw.Synchronize(f)
+	if u.cw == nil {
+		return
 	}
+	u.mw.Synchronize(func() {
+		// A worker hands its result back through here. A panic inside the
+		// callback would otherwise unwind the message loop and take the whole
+		// process with it — the "it just closed by itself" report. Recover, log
+		// once, and keep the session alive: whatever the callback failed to
+		// apply is one stale value, not a lost connection.
+		defer func() {
+			if rec := recover(); rec != nil {
+				syncPanics++
+				if syncPanics <= 5 {
+					u.appendLog(fmt.Sprintf("后台回调异常（已跳过该次更新）: %v", rec), 2, false, false)
+					u.invalidate()
+				}
+			}
+		}()
+		f()
+	})
 }
 
 func (u *natUI) invalidate() {
@@ -737,7 +951,124 @@ func (u *natUI) startControlCheck(manual bool) {
 	}()
 }
 
+// guardLogLoop mirrors the detached health guard's findings into the log panel.
+// The guard is a separate process whose stderr lands in xehn.log, not in this
+// window's in-memory log; without this mirror a guard-driven repair or give-up
+// flips the home tile to "disconnected" with no explanation on screen (the
+// "connected then disconnected, but the log says nothing" report). Only lines
+// the guard tags with [guard] are surfaced, so the GUI's own file output and the
+// core's chatter are not duplicated here.
+func (u *natUI) guardLogLoop() {
+	home, err := appDir()
+	if err != nil {
+		return
+	}
+	path := filepath.Join(home, "xehn.log")
+	var offset int64
+	if fi, serr := os.Stat(path); serr == nil {
+		offset = fi.Size()
+	}
+	t := time.NewTicker(2 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-u.ctx.Done():
+			return
+		case <-t.C:
+		}
+		f, oerr := os.Open(path)
+		if oerr != nil {
+			continue
+		}
+		fi, serr := f.Stat()
+		if serr != nil {
+			f.Close()
+			continue
+		}
+		if fi.Size() < offset {
+			offset = 0 // truncated or rotated
+		}
+		if fi.Size() == offset {
+			f.Close()
+			continue
+		}
+		if _, serr := f.Seek(offset, io.SeekStart); serr != nil {
+			f.Close()
+			continue
+		}
+		data, _ := io.ReadAll(io.LimitReader(f, 1<<20))
+		f.Close()
+		// Consume only complete lines so a line being appended concurrently is
+		// not split across two ticks.
+		end := strings.LastIndexByte(string(data), '\n')
+		if end < 0 {
+			continue
+		}
+		offset += int64(end + 1)
+		for _, line := range strings.Split(string(data[:end+1]), "\n") {
+			line = strings.TrimRight(line, "\r")
+			i := strings.Index(line, "[guard]")
+			if i < 0 {
+				continue
+			}
+			txt := strings.TrimSpace(line[i+len("[guard]"):])
+			if txt == "" {
+				continue
+			}
+			bad := strings.Contains(txt, "失败") || strings.Contains(txt, "断开") ||
+				strings.Contains(txt, "无法") || strings.Contains(txt, "结束会话")
+			u.sync(func() { u.addLog("守护："+txt, bad) })
+		}
+	}
+}
+
+// rateFromTotals turns two cumulative counter reads into a bytes/sec rate and
+// updates the session totals. It returns -1 for either direction when no rate is
+// knowable yet (first sample, or the counters went backwards because the core
+// restarted them on a reconnect) — the caller only paints non-negative values.
+//
+// Why not the core's own per-event "up"/"down": /traffic emits one object per
+// second whose fields are the delta of mihomo's last accounting window, not the
+// throughput of the transfer in flight. Measured on a live session they ranged
+// from 9.8 KB/s to 15 MB/s within a single download and read 0 in between, which
+// is why the panel displayed a 12 MB/s session as "20-30 Mbps down / 120+ up".
+// Differencing the cumulative counters tracked the same transfer to within 1%
+// (14.08 vs 13.92 MB/s over one window).
+func (m *natModel) rateFromTotals(upTotal, downTotal int64, now time.Time) (up, down int64) {
+	prevUp, prevDown, prevAt := m.trafficUp, m.trafficDown, m.trafficAt
+	m.trafficUp, m.trafficDown, m.trafficAt = upTotal, downTotal, now
+	// stays -1,-1 when there is nothing to difference
+	up, down = -1, -1
+	if prevAt.IsZero() || upTotal < prevUp || downTotal < prevDown {
+		return up, down
+	}
+	el := now.Sub(prevAt).Seconds()
+	if el < 0.5 {
+		return up, down
+	}
+	up = int64(float64(upTotal-prevUp) / el)
+	down = int64(float64(downTotal-prevDown) / el)
+	// The "本次会话" text claims these are the session's totals, which is what
+	// the cumulative counters already are. They used to be left at 0 forever.
+	m.sessionUp, m.sessionDown = upTotal, downTotal
+	return up, down
+}
+
 func (u *natUI) statusLoop() {
+	// A killed client, a crash or a reboot leaves connected:true plus the
+	// PREVIOUS exit IP/country in state.json. The first tick would otherwise
+	// paint that stale (often US) exit for seconds before the idle probe
+	// corrects it — the "starts as America, then shows the local IP" report.
+	// A live mihomo answers its local API instantly; if it does not, there is
+	// no session to display. Do this once at startup, not on every tick.
+	if st, err := loadState(); err == nil && st.Connected {
+		if _, _, terr := core.Traffic(st.APIPort); terr != nil {
+			st.Connected = false
+			st.ExitIP, st.ExitIPv6, st.Country, st.Colo, st.NodeCity = "", "", "", "", ""
+			st.CorePID, st.PsiphonPID = 0, 0
+			_ = saveState(st)
+		}
+	}
 	t := time.NewTicker(2 * time.Second)
 	defer t.Stop()
 	var blocker string
@@ -767,7 +1098,7 @@ func (u *natUI) statusLoop() {
 			u.m.blockerChecked = true
 			blocker = core.DetectProxyBlocker()
 		}
-		var exIP, cc, colo, city string
+		var exIP, exIPv6, cc, colo, city string
 		var lat int64 = -1
 		var up, down int64 = -1, -1
 		if st.Connected {
@@ -776,7 +1107,7 @@ func (u *natUI) statusLoop() {
 			// speed.cloudflare.com/meta, and blanking the country/colo that the
 			// connect itself verified makes them flicker off right after
 			// "Connected" appears.
-			exIP, cc, colo, city = st.ExitIP, st.Country, st.Colo, st.NodeCity
+			exIP, exIPv6, cc, colo, city = st.ExitIP, st.ExitIPv6, st.Country, st.Colo, st.NodeCity
 			if st.OpenVPNMode && st.OpenVPNNode != nil {
 				// The relay is the egress; the carrier's WARP country is not.
 				// Older sessions saved that carrier country into Country, so
@@ -790,6 +1121,9 @@ func (u *natUI) statusLoop() {
 				tunnelFails = 0
 				if probe.ExitIP != "" {
 					exIP = probe.ExitIP
+				}
+				if probe.ExitIPv6 != "" {
+					exIPv6 = probe.ExitIPv6
 				}
 				if probe.Country != "" {
 					cc = probe.Country
@@ -806,8 +1140,11 @@ func (u *natUI) statusLoop() {
 			if d, err := core.ProxyDelay(st.APIPort, "WARP", "http://www.gstatic.com/generate_204"); err == nil {
 				lat = d
 			}
-			if u2, d2, err := core.Traffic(st.APIPort); err == nil {
-				up, down = u2, d2
+			// The live rate comes from differencing the core's cumulative
+			// counters between two polls; see rateFromTotals for why the
+			// per-event "up"/"down" field must not be painted as a rate.
+			if upT, downT, tErr := core.TrafficTotals(st.APIPort); tErr == nil {
+				up, down = u.m.rateFromTotals(upT, downT, time.Now())
 			}
 			// Ownership decides who is allowed to repair, and it is decided by
 			// the claim: this GUI only gets it when nobody else holds it -
@@ -918,15 +1255,35 @@ func (u *natUI) statusLoop() {
 				// probing; its snapshot is older than the state already shown.
 				return
 			}
-			// Persist a relay-country correction once, so status/CLI and the
-			// next process agree with what the home page now shows.
-			if st.Connected && st.OpenVPNMode && cc != "" && st.Country != cc {
-				st.Country, st.Colo, st.NodeCity = cc, colo, city
+			// Persist a CONFIRMED exit once, for every mode (not just
+			// OpenVPN). Otherwise each tick re-reads the WARP carrier's US
+			// from state.json, a successful probe paints GB, and the next
+			// failed probe falls back to US — the US/GB flicker.
+			if st.Connected && ((cc != "" && st.Country != cc) || (exIPv6 != "" && st.ExitIPv6 != exIPv6)) {
+				st.Country, st.Colo, st.NodeCity, st.ExitIP, st.ExitIPv6 = cc, colo, city, exIP, exIPv6
 				_ = saveState(st)
 			}
-			st.ExitIP, st.Country, st.Colo, st.NodeCity = exIP, cc, colo, city
+			st.ExitIP, st.ExitIPv6, st.Country, st.Colo, st.NodeCity = exIP, exIPv6, cc, colo, city
 			u.m.status = st
 			u.m.proxyBlocker = blocker
+			// Keep watching the host proxy for the whole session. Another client
+			// (v2rayN rewrites WinINET on its own timer) can take it away minutes
+			// after connect; the tunnel stays up, the window keeps saying 已连接,
+			// and every browser goes out directly — the user believes they are on
+			// Psiphon while their ISP sees the real address.
+			if u.m.connected && !st.TUN && !st.NoProxy && st.MixedPort > 0 {
+				if !core.SystemProxyEnabledAt(st.MixedPort) {
+					if !u.m.proxyLost {
+						u.m.proxyLost = true
+						u.addLog(trf("系统代理已被其它程序改动，当前流量可能未经过隧道（应为 127.0.0.1:%d）", st.MixedPort), true)
+					}
+				} else if u.m.proxyLost {
+					u.m.proxyLost = false
+					u.addLog(tr("系统代理已恢复，流量重新经过隧道"), false)
+				}
+			} else if u.m.proxyLost {
+				u.m.proxyLost = false
+			}
 			// While an attempt is in flight the pipeline owns this flag. A poll
 			// that read state.json before the cancel landed must not flip the
 			// button back to "已连接" afterwards — that is the "cancelled, then
@@ -934,8 +1291,32 @@ func (u *natUI) statusLoop() {
 			if !u.m.connecting && !u.m.cancelling && !u.m.working {
 				u.m.connected = st.Connected
 			}
-			if u.m.localLan == "" {
-				u.m.localLan = localLanIP()
+			// Recompute on a slow cadence, not just when empty: a machine that
+			// gains a Docker/WSL adapter mid-session would otherwise keep
+			// advertising a 172.x address that no phone can reach, and a Wi-Fi
+			// switch changes the answer too. Enumerating adapters is a few
+			// hundred microseconds, so every 30s is free.
+			if u.m.localLan == "" || localTick%15 == 0 {
+				if ip := localLanIP(); ip != "" {
+					u.m.localLan = ip
+				}
+			}
+			// Periodic stale-proxy sweep. The startup heal runs while an orphan
+			// core from a killed session may still hold the port, so it sees a
+			// listener and backs off; that core then dies and the host proxy is
+			// left pointing at nothing. Re-checking once a minute while idle
+			// catches that window without ever touching a live session.
+			if time.Since(u.lastHealAt) > time.Minute &&
+				!u.m.connected && !u.m.connecting && !u.m.working {
+				u.lastHealAt = time.Now()
+				port := u.m.set.MixedPort
+				go func() {
+					if healProxyIfStale(port) {
+						u.sync(func() {
+							u.addLog(trf("已清理残留的系统代理（127.0.0.1:%d，端口已无监听）", port), false)
+						})
+					}
+				}()
 			}
 			if lip != "" {
 				u.m.localIP, u.m.localCC, u.m.localCity = lip, lcc, lcity
@@ -956,9 +1337,20 @@ func (u *natUI) statusLoop() {
 				if len(u.m.downRates) > 120 {
 					u.m.downRates = u.m.downRates[len(u.m.downRates)-120:]
 				}
+				if up > u.m.peakUp {
+					u.m.peakUp = up
+				}
+				if down > u.m.peakDown {
+					u.m.peakDown = down
+				}
 			}
-			if !st.Connected && (len(u.m.upRates) > 0 || len(u.m.downRates) > 0) {
+			if !st.Connected && (len(u.m.upRates) > 0 || len(u.m.downRates) > 0 || !u.m.trafficAt.IsZero()) {
 				u.m.upRates, u.m.downRates = nil, nil
+				u.m.peakUp, u.m.peakDown = 0, 0
+				u.m.sessionUp, u.m.sessionDown = 0, 0
+				u.m.trafficUp, u.m.trafficDown, u.m.trafficAt = 0, 0, time.Time{}
+				u.m.shareBytes = [5]int64{}
+				u.m.shareTotal = 0
 			}
 			// Never clobber the busy flag while a connect/disconnect is in
 			// flight: first-use connects spend minutes scanning, and wiping
@@ -973,9 +1365,12 @@ func (u *natUI) statusLoop() {
 }
 
 func (u *natUI) spinLoop() {
-	// 40ms (25fps) is the slowest rate at which a rotating arc still reads as
-	// smooth; the previous 60ms tick visibly stepped.
-	t := time.NewTicker(40 * time.Millisecond)
+	// 16ms (~60fps) drives the connect button while a connect/disconnect is in
+	// flight, and the page-switch slide. On the home page the hexagon's slow
+	// breathing glow (2.2-4.5s cycles) only needs ~7.5fps (every 8th tick), so
+	// idle repaints cost half what they did at 15fps on old machines; other
+	// pages cost nothing when nothing animates.
+	t := time.NewTicker(16 * time.Millisecond)
 	defer t.Stop()
 	for {
 		select {
@@ -984,12 +1379,55 @@ func (u *natUI) spinLoop() {
 		case <-t.C:
 		}
 		u.sync(func() {
-			if u.m.connecting {
+			// A minimised or hidden window cannot show a frame, so nothing below
+			// is worth painting. The spin counter still advances so the glow and
+			// spinners resume mid-cycle when the window comes back.
+			hidden := u.windowHidden()
+			if u.m.connecting || u.m.working {
 				u.m.spin++
+				if hidden {
+					return
+				}
+				u.invalidate()
+				return
+			}
+			// The subscription latency test turns a per-node spinner; ~20fps
+			// (every 3rd tick) is smooth enough and only runs while testing.
+			if u.m.page == pageNodes && u.subDelayBusy.Load() {
+				u.m.spin++
+				if u.m.spin%3 == 0 && !hidden {
+					u.invalidate()
+				}
+				return
+			}
+			if u.m.page == "home" {
+				u.m.spin++
+				if u.m.spin%8 == 0 && !hidden {
+					u.invalidate()
+				}
+				return
+			}
+			if time.Since(u.pageAnimAt) < 260*time.Millisecond && !hidden {
 				u.invalidate()
 			}
 		})
 	}
+}
+
+// windowHidden reports a minimised or hidden window. Painting a window nobody
+// can see is the last idle cost worth removing: the home page repaints ~7.8fps
+// for its breathing glow and the connect button runs at 60fps, which a
+// background client should not pay.
+func (u *natUI) windowHidden() bool {
+	if u.mw == nil || !u.mw.Visible() {
+		return true
+	}
+	h := u.mw.Handle()
+	if h == 0 {
+		return true
+	}
+	r, _, _ := proc("IsIconic").Call(uintptr(h))
+	return r != 0
 }
 
 func (u *natUI) reloadEndpoints(force bool) {
@@ -997,6 +1435,11 @@ func (u *natUI) reloadEndpoints(force bool) {
 	outer, inner := u.m.outerProto, u.m.innerProto
 	if force {
 		go func() {
+			if !u.rescanBusy.CompareAndSwap(false, true) {
+				u.sync(func() { u.addLog(tr("已有扫描在进行中，忽略重复点击"), false) })
+				return
+			}
+			defer u.rescanBusy.Store(false)
 			opts := defaultConnectOptions(proto, false, true)
 			if proto == protoWWarp {
 				// Mirror runConnectCmd's chain normalisation: a wwarp scan is
@@ -1075,18 +1518,38 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 	go func() {
 		fresh, route, err := u.fetchVPNGatePool()
 		if len(fresh) > 0 {
+			// Replace, never accumulate. VPN Gate's list is live: a relay that
+			// is absent from this snapshot may already be offline, so carrying
+			// it forward from an earlier fetch would offer dead exits and make
+			// 刷新 meaningless. What a refresh delivers is exactly what the API
+			// says right now.
+			fresh = capVPNGatePool(fresh)
 			saveVPNGateCache(fresh)
+			// Paint before the second pass. The cheap sources already answered;
+			// holding the list back for a tunnel handshake would reintroduce
+			// exactly the delay this refresh exists to remove.
+			u.sync(func() {
+				u.m.vpnNodes = fresh
+				u.m.vpnCountries = vpnGateCountries(fresh)
+				// A refresh is a pure list fetch: rows stay 未检测 until the
+				// user presses 延迟测试. No TCP probe runs here.
+				u.m.vpnMeasured = false
+				u.m.vpnPoolNote = tr("正在从其他出口补充节点…")
+				u.addLog(trf("VPN Gate 节点获取成功：%d 个节点，%d 个国家（%s）",
+					len(fresh), len(u.m.vpnCountries), tr(route)), false)
+				u.invalidate()
+			})
+			fresh = u.supplementVPNGatePool(fresh)
 		}
 		u.sync(func() {
 			u.m.vpnPoolBusy = false
+			u.m.vpnPoolNote = ""
 			switch {
 			case len(fresh) > 0:
+				// Already painted; the supplement may have replaced the slice.
 				u.m.vpnNodes = fresh
 				u.m.vpnCountries = vpnGateCountries(fresh)
-				u.m.vpnMeasured = true
-				u.m.vpnPoolNote = ""
-				u.addLog(trf("VPN Gate 节点获取成功：%d 个节点，%d 个国家（%s）",
-					len(fresh), len(u.m.vpnCountries), tr(route)), false)
+				u.m.vpnMeasured = false
 			case len(u.m.vpnNodes) == 0:
 				if err != nil {
 					u.m.vpnPoolNote = trf("节点列表获取失败：%s（点击重试）", vpnShortErr(err))
@@ -1108,62 +1571,213 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 	}()
 }
 
-// fetchVPNGatePool runs the whole fetch pipeline off the GUI thread and probes
-// latency through whichever route delivered the list. route names the path that
-// answered, for the run log.
+// supplementVPNGatePool unions in the relays visible from a second egress and
+// returns the list to show.
+//
+// Why this is worth a tunnel: measured 2026-12-10, a mainland fetch and a
+// GitHub runner fetch taken three minutes apart had only 10 of ~99 relays in
+// common — union 185, with HR/MX/PE only visible from the runner and AR/ES/PH/
+// UA/VN only from the mainland. VPN Gate hands out a different subset per
+// source address, so a single vantage point can only ever see part of the pool.
+// The client's own second vantage point is the tunnel it already knows how to
+// build: the same API through the WARP underlay (or an imported subscription
+// node) returns relays the direct fetch was never shown.
+//
+// This is a same-refresh union, not accumulation: both lists describe what the
+// API says now, and the result is saved as one snapshot with one timestamp.
+//
+// Failure is silent by design. The cheap sources already painted a usable list;
+// a dead tunnel must not turn a successful refresh into an error.
+func (u *natUI) supplementVPNGatePool(base []vpnGateNode) []vpnGateNode {
+	extra, label, err := u.fetchVPNGatePoolFromOtherEgress()
+	if err != nil {
+		u.sync(func() {
+			u.addLog(trf("%s 视角补充失败：%s（沿用当前列表）", tr("其他出口"), vpnShortErr(err)), false)
+			u.invalidate()
+		})
+		return base
+	}
+	if len(extra) == 0 {
+		return base
+	}
+	merged := capVPNGatePool(unionVPNGateNodes(base, extra))
+	// Count by key, not by length: capVPNGatePool may drop relays when the union
+	// hits vpnGateMaxNodes, so a length comparison would report "no new nodes"
+	// for a pass that actually replaced the pool.
+	had := make(map[string]bool, len(base))
+	for _, n := range base {
+		had[n.dedupeKey()] = true
+	}
+	added := 0
+	for _, n := range merged {
+		if !had[n.dedupeKey()] {
+			added++
+		}
+	}
+	if added == 0 {
+		u.sync(func() {
+			u.addLog(trf("%s 视角没有新增节点（看到 %d 个）", tr(label), len(extra)), false)
+			u.invalidate()
+		})
+		return base
+	}
+	saveVPNGateCache(merged)
+	u.sync(func() {
+		u.m.vpnNodes = merged
+		u.m.vpnCountries = vpnGateCountries(merged)
+		u.m.vpnMeasured = false
+		u.addLog(trf("%s 视角补充 %d 个节点，合计 %d 个",
+			tr(label), added, len(merged)), false)
+		u.invalidate()
+	})
+	return merged
+}
+
+// fetchVPNGatePoolFromOtherEgress fetches the same list through an egress other
+// than the host's own address. Subscription mode uses its imported node;
+// everything else uses a throwaway WARP tunnel on the protocol the user
+// actually connects with.
+func (u *natUI) fetchVPNGatePoolFromOtherEgress() ([]vpnGateNode, string, error) {
+	if u.m.set.ConnMode == "subscription" {
+		fronts := subscriptionFronts(u.m.set)
+		if len(fronts) == 0 {
+			return nil, "", fmt.Errorf("订阅模式还没有导入节点，请先在「节点」页导入订阅")
+		}
+		return fetchVPNGateViaSubscriptionRace(u.ctx, u.m.set.CustomProxies, fronts)
+	}
+	// allowScan=false: this runs after the list is already on screen, so it may
+	// use a cached endpoint but must never start a scan.
+	nodes, err := u.fetchVPNGatePoolViaWARP(false)
+	if err != nil {
+		return nil, "", err
+	}
+	return nodes, "WARP 隧道", nil
+}
+
+// loadVPNGateCacheOnly fills the picker from the on-disk cache. No network
+// request, no classification lookup and no TCP probe: startup, switch toggle
+// and opening the region picker must never fetch or measure anything. Only the
+// 刷新 button may fetch live data, and only 延迟测试 may measure a node.
+func (u *natUI) loadVPNGateCacheOnly() {
+	nodes, _ := loadVPNGateCache()
+	if len(nodes) == 0 {
+		return
+	}
+	u.m.vpnNodes = nodes
+	u.m.vpnCountries = vpnGateCountries(nodes)
+	// A fresh read carries no measurements: rows show 未检测 until the user
+	// runs the manual OpenVPN handshake/speed test.
+	u.m.vpnMeasured = false
+}
+
+// fetchVPNGatePool pulls the node list and classifies it off the GUI thread.
+// It deliberately does NOT measure latency: a refresh is a pure list fetch.
+// The only latency/speed numbers shown are real OpenVPN handshake + download
+// results produced by the manual 延迟测试 button.
 func (u *natUI) fetchVPNGatePool() ([]vpnGateNode, string, error) {
-	directErr := error(nil)
-	if raw, err := fetchVPNGateDirect(u.ctx); err == nil {
-		if nodes := parseVPNGateCSV(raw); len(nodes) > 0 {
-			u.sync(func() { u.m.vpnPoolNote = tr("正在识别家宽/机房节点…") })
-			enrichCtx, cancel := context.WithTimeout(u.ctx, 20*time.Second)
-			_, _ = enrichVPNGateClasses(enrichCtx, &http.Client{Timeout: 15 * time.Second}, nodes)
-			cancel()
-			u.sync(func() { u.m.vpnPoolNote = tr("正在测量节点延迟…") })
-			measureVPNGateLatency(u.ctx, nodes)
-			sortVPNGateNodesByLatency(nodes)
-			return nodes, "直连", nil
-		}
-		directErr = fmt.Errorf("VPN Gate 返回的列表为空")
-	} else {
-		directErr = err
+	// Race the cheap sources instead of walking them in order.
+	//
+	// The old chain was direct → proxy → subscription/WARP, and on a blocked
+	// network the first hop can only time out: its full 6s budget was spent
+	// before the route that works was even started. Now the cloud pool (a CDN
+	// file that needs no tunnel), the direct API and — when a session is up —
+	// the running core's mixed port all start at once. The first answer paints
+	// the list, anything else landing inside the grace window is merged in, and
+	// the union is strictly more relays than any one of them sees.
+	routes := []vpnGateRoute{
+		vpnGateCloudRoute(),
+		vpnGateCSVRoute("直连", fetchVPNGateDirect),
 	}
-
-	proxyErr := directErr
+	proxyPort := 0
 	if st, lerr := loadState(); lerr == nil && st.Connected && st.MixedPort > 0 {
-		if raw, perr := fetchVPNGateViaProxy(u.ctx, st.MixedPort); perr == nil {
-			if nodes := parseVPNGateCSV(raw); len(nodes) > 0 {
-				u.sync(func() { u.m.vpnPoolNote = tr("正在识别家宽/机房节点…") })
-				enrichCtx, cancel := context.WithTimeout(u.ctx, 20*time.Second)
-				_, _ = enrichVPNGateClasses(enrichCtx, vpnGateProxyClient(st.MixedPort, 15*time.Second), nodes)
-				cancel()
-				u.sync(func() { u.m.vpnPoolNote = tr("正在测量节点延迟…") })
-				measureVPNGateLatency(u.ctx, nodes)
-				sortVPNGateNodesByLatency(nodes)
-				return nodes, "本机代理", nil
-			}
-		} else {
-			proxyErr = perr
+		proxyPort = st.MixedPort
+		routes = append(routes, vpnGateCSVRoute("本机代理", func(ctx context.Context) ([]byte, error) {
+			return fetchVPNGateViaProxy(ctx, proxyPort)
+		}))
+	}
+	nodes, labels, errs := raceVPNGateRoutes(u.ctx, routes, vpnGateRaceGrace, func(msg string) {
+		u.sync(func() { u.addLog(msg, false) })
+	})
+	routeErrs := joinVPNGateErrs(errs)
+	if len(nodes) > 0 {
+		// Classify through the proxy when there is one: ip-api is blocked on
+		// exactly the networks where the direct fetch failed.
+		var client *http.Client
+		if proxyPort > 0 {
+			client = vpnGateProxyClient(proxyPort, 15*time.Second)
 		}
+		u.classifyVPNGatePool(nodes, client)
+		sortVPNGateNodesByLatency(nodes)
+		return nodes, strings.Join(labels, "+"), nil
 	}
 
+	// Subscription mode has no WARP tunnel to fall back on, and building one
+	// here would contradict the mode. The honest fallback is the mode's own
+	// first hop: fetch through the imported node the session would use. Without
+	// this, a network that blocks vpngate.net directly left subscription mode
+	// with no way to refresh the exit pool at all ("无法拉取节点").
+	if u.m.set.ConnMode == "subscription" {
+		u.sync(func() {
+			u.m.vpnPoolNote = tr("直连不可用，正在经订阅节点获取节点…")
+			u.addLog(tr("直连不可用，正在经订阅节点获取节点…"), false)
+			u.invalidate()
+		})
+		var lastErr error
+		fronts := subscriptionFronts(u.m.set)
+		for i, front := range fronts {
+			if i > 0 {
+				prev := fronts[i-1]
+				u.sync(func() {
+					u.addLog(trf("前置节点 %s 不可用，换下一个…", prev), false)
+					u.invalidate()
+				})
+			}
+			nodes, serr := fetchVPNGateViaSubscription(u.ctx, u.m.set.CustomProxies, front)
+			if serr == nil {
+				return nodes, "订阅节点", nil
+			}
+			lastErr = serr
+		}
+		if lastErr == nil {
+			lastErr = fmt.Errorf("没有可用于抓取的订阅节点")
+		}
+		return nil, "", fmt.Errorf("%s；订阅节点: %s", routeErrs, vpnShortErr(lastErr))
+	}
 	u.sync(func() {
 		u.m.vpnPoolNote = tr("直连不可用，正在经 WARP 获取节点…")
 		u.addLog(tr("直连不可用，正在经 WARP 获取节点…"), false)
 		u.invalidate()
 	})
-	nodes, werr := u.fetchVPNGatePoolViaWARP()
+	nodes, werr := u.fetchVPNGatePoolViaWARP(true)
 	if werr != nil {
-		return nil, "", fmt.Errorf("%s；WARP: %s", vpnShortErr(proxyErr), vpnShortErr(werr))
+		return nil, "", fmt.Errorf("%s；WARP: %s", routeErrs, vpnShortErr(werr))
 	}
 	return nodes, "WARP 隧道", nil
+}
+
+// classifyVPNGatePool runs the two-source IP classification. proxyClient is
+// non-nil when the pool itself was fetched through the local proxy.
+func (u *natUI) classifyVPNGatePool(nodes []vpnGateNode, proxyClient *http.Client) {
+	u.sync(func() { u.m.vpnPoolNote = tr("正在识别家宽/机房节点…") })
+	client := proxyClient
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+	enrichCtx, cancel := context.WithTimeout(u.ctx, 25*time.Second)
+	defer cancel()
+	_, _ = enrichVPNGateClasses(enrichCtx, client, nodes)
 }
 
 // fetchVPNGatePoolViaWARP builds a throwaway tunnel on the protocol the user
 // actually connects with and fetches through it. The endpoint preference is the
 // user's selected endpoint first, then the last endpoint that ever worked, then
 // the cached scan — a half-dead selection costs one handshake, not the fetch.
-func (u *natUI) fetchVPNGatePoolViaWARP() ([]vpnGateNode, error) {
+//
+// allowScan=false is for the supplementary second pass: a refresh must never
+// start a one-to-two-minute endpoint scan for a list the user did not ask to
+// wait for. Without a cached scan the pass simply reports "no endpoint" and the
+// refresh keeps the list it already has.
+func (u *natUI) fetchVPNGatePoolViaWARP(allowScan bool) ([]vpnGateNode, error) {
 	underlay := u.m.proto
 	if protoChained(underlay) {
 		underlay = protoAWG
@@ -1178,7 +1792,7 @@ func (u *natUI) fetchVPNGatePoolViaWARP() ([]vpnGateNode, error) {
 		return nil, err
 	}
 	var results []cachedEndpoint
-	if cs, ok := cachedScanFor(underlay, false); ok {
+	if cs, ok := cachedScanFor(underlay, scanFamilyV6()); ok {
 		results = cs.Results
 	}
 	prefer := u.m.pin
@@ -1202,6 +1816,12 @@ func (u *natUI) fetchVPNGatePoolViaWARP() ([]vpnGateNode, error) {
 				prefer = ""
 			}
 		}
+		if !allowScan {
+			if quickErr != nil {
+				return nil, quickErr
+			}
+			return nil, fmt.Errorf("没有可用的 WARP 端点")
+		}
 		u.sync(func() {
 			u.m.vpnPoolNote = tr("正在扫描 WARP 端点（约 1-2 分钟）…")
 			u.addLog(tr("正在扫描 WARP 端点（约 1-2 分钟）…"), false)
@@ -1216,34 +1836,42 @@ func (u *natUI) fetchVPNGatePoolViaWARP() ([]vpnGateNode, error) {
 		}
 		results = fresh
 	}
-	return fetchVPNGateNodesViaWARP(u.ctx, results, run, prefer)
-}
-
-// probeVPNGateLatencyAsync fills in the latency column when the pool came from
-// the cache: the cache intentionally stores no timing, so without this the
-// picker would show "未测" for every node until the next live fetch.
-func (u *natUI) probeVPNGateLatencyAsync() {
-	if u.m.vpnProbeBusy || u.m.vpnMeasured || len(u.m.vpnNodes) == 0 {
-		return
+	// Bound the whole attempt: a dead peer makes every round-trip wait for its
+	// timeout, and two endpoints can hold the "正在获取" note for minutes.
+	fctx, fcancel := context.WithTimeout(u.ctx, 50*time.Second)
+	nodes, ferr := fetchVPNGateNodesViaWARP(fctx, results, run, prefer)
+	fcancel()
+	if ferr == nil {
+		return nodes, nil
 	}
-	u.m.vpnProbeBusy = true
-	nodes := append([]vpnGateNode(nil), u.m.vpnNodes...)
-	go func() {
-		measureVPNGateLatency(u.ctx, nodes)
-		sortVPNGateNodesByLatency(nodes)
+	// The cached endpoints carried nothing. That is the normal state after the
+	// network moved (or after a bad scan): a WireGuard tunnel to a dead peer
+	// still "starts", so the cache keeps claiming the endpoint is working.
+	// One forced rescan and one retry — this is what makes WARP mode able to
+	// fetch the list again instead of reporting failure forever.
+	if allowScan && len(results) > 0 {
 		u.sync(func() {
-			u.m.vpnProbeBusy = false
-			if u.m.vpnMeasured {
-				// A live refresh finished first; its pool is newer than this
-				// probe's cached copy.
-				return
-			}
-			u.m.vpnMeasured = true
-			u.m.vpnNodes = nodes
-			u.m.vpnCountries = vpnGateCountries(nodes)
+			u.m.vpnPoolNote = tr("缓存端点无法转发，重新扫描 WARP 端点（约 1-2 分钟）…")
+			u.addLog(tr("缓存端点无法转发，重新扫描 WARP 端点（约 1-2 分钟）…"), false)
 			u.invalidate()
 		})
-	}()
+		scanOpts := opts
+		scanOpts.scanNow = true
+		fresh, _, serr := runCachedScan(u.ctx, scanOpts)
+		if serr == nil && len(fresh) > 0 {
+			rctx, rcancel := context.WithTimeout(u.ctx, 50*time.Second)
+			nodes, rerr := fetchVPNGateNodesViaWARP(rctx, fresh, run, "")
+			rcancel()
+			if rerr == nil {
+				return nodes, nil
+			}
+			return nil, fmt.Errorf("%s；重扫后仍失败: %s", vpnShortErr(ferr), vpnShortErr(rerr))
+		}
+		if serr != nil {
+			return nil, fmt.Errorf("%s；重扫: %s", vpnShortErr(ferr), vpnShortErr(serr))
+		}
+	}
+	return nil, ferr
 }
 
 // protoOK reports whether the installed core parses this protocol's config.
@@ -1254,6 +1882,55 @@ func (u *natUI) protoOK(p string) bool {
 		return true
 	}
 	return u.m.capab[p]
+}
+
+// exitOK reports whether the stacked exits (Psiphon / VPN Gate) are available.
+// Subscription mode has no WARP tunnel — the imported node is the underlay —
+// so the leftover WARP protocol choice must not veto the exits there. WARP
+// mode still excludes chained protocols, whose nested tunnel cannot carry a
+// third hop.
+func (u *natUI) exitOK() bool {
+	return u.m.set.ConnMode == "subscription" || !protoChained(u.m.proto)
+}
+
+// exitV6OK reports whether an exit can work on an IPv6-only tunnel. Neither
+// exit can: VPN Gate relays are IPv4-only (and mihomo's openvpn outbound cannot
+// carry a v6 tunnel at all), and Psiphon's own servers are reached over IPv4.
+// A v6-only tunnel has no route to either target, so the switches are disabled
+// instead of being left to fail after a 30-second connect attempt.
+func (u *natUI) exitV6OK() bool {
+	return u.m.set.IPFamily != famV6
+}
+
+// exitToggleID reports whether id belongs to one of the two stacked-exit
+// switches. Those rows stay clickable while disabled so the press can be
+// answered with the reason instead of doing nothing (see rowToggle).
+func exitToggleID(id string) bool {
+	return id == "psiphon" || id == "openvpn"
+}
+
+// exitBlockReason explains why the given exit switch cannot be turned on right
+// now, in the same terms the settings page uses for its sub line. Empty means
+// the switch is available. Kept next to exitOK/exitV6OK so the painter and the
+// click handler cannot drift apart — they used to compute this separately.
+func (u *natUI) exitBlockReason(id string) string {
+	isOVPN := id == "openvpn"
+	if !u.exitV6OK() {
+		if isOVPN {
+			return tr("仅 IPv6 下不可用：VPN Gate 中继只有 IPv4")
+		}
+		return tr("仅 IPv6 下不可用：Psiphon 服务器经 IPv4 出网")
+	}
+	if !u.exitOK() {
+		if isOVPN {
+			return tr("链式协议（双层隧道）下不可叠加 OpenVPN：先切到单层协议")
+		}
+		return tr("链式协议（双层隧道）下不可叠加 Psiphon：先切到单层协议")
+	}
+	if isOVPN && !u.protoOK(probeOpenVPNProto) {
+		return tr("当前核心不支持 OpenVPN 出站")
+	}
+	return ""
 }
 
 // probeCore stats the core binary and, when present, asks it which protocols
@@ -1296,6 +1973,10 @@ func (u *natUI) probeCore() {
 		u.m.capab = supported
 		if perr != nil {
 			u.addLog("Core 能力探测失败: "+perr.Error(), true)
+			// A file that exists but cannot be executed is almost always a
+			// security product or Smart App Control, not a broken download.
+			// Give the exact recovery steps instead of the generic "请升级核心".
+			u.addLog(tr("核心文件存在却无法运行时：请把 XEHN 目录加入杀毒软件白名单；右键 xehn.exe 与 core\\mihomo.exe → 属性 → 勾选「解除锁定」；Windows 安全中心检查「智能应用控制」是否拦截。完成后重启程序"), true)
 		} else {
 			var ok []string
 			for _, r := range protoRuns {
@@ -1310,7 +1991,7 @@ func (u *natUI) probeCore() {
 }
 
 func (u *natUI) applyEndpoints(proto string) {
-	cs, ok := cachedScanFor(proto, false)
+	cs, ok := cachedScanFor(proto, scanFamilyV6())
 	if !ok || len(cs.Results) == 0 {
 		u.m.endpoints = nil
 		u.m.scanFresh = false
@@ -1375,11 +2056,47 @@ func (u *natUI) addLogFull(text string, lv int, core bool) {
 // disconnect, without the core's own chatter.
 func (u *natUI) addLogStage(text string) { u.appendLog(text, 0, false, true) }
 
+// Log retention. The client's own lines are never dropped — a failed connect is
+// diagnosed from them and they arrive at human pace. The core's chatter is what
+// floods: mihomo logs every connection, rule match and DNS lookup, so an
+// unbounded panel grew without limit on a long session (the "memory climbs and
+// the UI freezes" report). maxLogLines is the hard ceiling on the whole panel;
+// maxCoreLogLines is the budget core lines get when a trim happens, so the
+// client's own session lines survive a flood.
+const (
+	maxCoreLogLines = 3000
+	maxLogLines     = 20000
+	trimLogTarget   = 12000
+)
+
 func (u *natUI) appendLog(text string, lv int, core, stage bool) {
-	// The full session log is kept: copy, diagnostics and scrollback must be
-	// able to reach every line, so dropping old entries here silently shortened
-	// exactly the history a failed connect needs.
 	u.m.logs = append(u.m.logs, natLog{at: time.Now(), text: text, lv: lv, core: core, stage: stage})
+	if len(u.m.logs) > maxLogLines {
+		u.trimLogs()
+	}
+}
+
+// trimLogs keeps the newest lines, giving core chatter at most half the budget
+// so the client's own session lines survive a flood. It runs only once the
+// panel passes the hard ceiling, so the scan is amortised over thousands of
+// appends rather than paid per line.
+func (u *natUI) trimLogs() {
+	coreBudget := maxCoreLogLines
+	out := make([]natLog, 0, trimLogTarget)
+	for i := len(u.m.logs) - 1; i >= 0 && len(out) < trimLogTarget; i-- {
+		l := u.m.logs[i]
+		if l.core {
+			if coreBudget == 0 {
+				continue
+			}
+			coreBudget--
+		}
+		out = append(out, l)
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	u.m.logs = out
 }
 
 // logText renders every retained line for the clipboard and diagnostics. The
@@ -1454,7 +2171,8 @@ func (u *natUI) action(id string) {
 			// Nested protocols cannot carry IPv6 (inner MTU is below the v6
 			// minimum), so the family follows the capability down to v4 rather
 			// than letting the page offer a choice the renderer would ignore.
-			if !protoV6Capable(p) && m.set.IPFamily != famV4 {
+			// Subscription mode has no WARP tunnel, so the gate skips it.
+			if m.set.ConnMode != "subscription" && !protoV6Capable(p) && m.set.IPFamily != famV4 {
 				u.mutateSettings(func(s *clientSettings) {
 					s.IPFamily = famV4
 					s.Pin = ""
@@ -1470,36 +2188,65 @@ func (u *natUI) action(id string) {
 			}
 		}
 	case id == "psiphon":
+		if !u.exitV6OK() {
+			u.addLog(tr("仅 IPv6 模式下不能启用出口：Psiphon 服务器经 IPv4 出网"), true)
+			return
+		}
+		if !u.exitOK() {
+			// The renderer disables this row under a chained protocol; say why
+			// instead of letting the press vanish into the void.
+			u.addLog(u.exitBlockReason("psiphon"), true)
+			return
+		}
 		m.psiphon = !m.psiphon
 		// The two exits replace the same thing; enabling one turns the other
 		// off instead of letting a file/UI carry both.
 		if m.psiphon {
 			m.openvpn = false
+			// The stacked exit is v4-only. Clamp the live family now:
+			// saveSettings normalizes a copy, so without this the in-memory
+			// selector would keep offering a v6 the session cannot carry.
+			if m.set.IPFamily != famV4 {
+				m.pin = ""
+				u.mutateSettings(func(s *clientSettings) {
+					s.IPFamily = famV4
+					s.Pin = ""
+				})
+			}
 		}
 		u.invalidate()
 		// Hot switch, like the protocol chips: a live connection swaps its exit
 		// without making the user disconnect by hand first.
-		if m.connected && !protoChained(m.proto) && !m.working && !m.connecting {
+		if m.connected && u.exitOK() && !m.working && !m.connecting {
 			u.doSwitch()
 		}
 	case id == "openvpn":
-		if protoChained(m.proto) {
+		if reason := u.exitBlockReason("openvpn"); reason != "" {
+			u.addLog(reason, true)
 			return
 		}
 		m.openvpn = !m.openvpn
 		if m.openvpn {
 			m.psiphon = false
+			// VPN Gate is v4 end to end; clamp the family like Psiphon does.
+			if m.set.IPFamily != famV4 {
+				m.pin = ""
+				u.mutateSettings(func(s *clientSettings) {
+					s.IPFamily = famV4
+					s.Pin = ""
+				})
+			}
 		}
 		u.invalidate()
 		if m.openvpn {
-			// The dropdown needs the pool; the cached list usually answers
-			// instantly, a stale one refreshes in the background.
-			u.refreshVPNGatePool()
+			// Manual refresh only. Turning the switch on must not fetch the
+			// pool from the network behind the user's back.
+			u.loadVPNGateCacheOnly()
 		}
 		if m.connected && !m.working && !m.connecting {
 			u.doSwitch()
 		}
-	case id == "drop:region", id == "drop:vpnregion", id == "drop:proto", id == "drop:family", id == "drop:preset":
+	case id == "drop:region", id == "drop:vpnregion", id == "drop:proto", id == "drop:family", id == "drop:preset", id == "drop:capture", id == "drop:homenode", id == "drop:connmode", id == "drop:addmenu", id == "drop:submgr":
 		which := strings.TrimPrefix(id, "drop:")
 		if m.dropOpen == which {
 			m.dropOpen = ""
@@ -1507,17 +2254,91 @@ func (u *natUI) action(id string) {
 			m.dropOpen = which
 			if which == "vpnregion" {
 				m.vpnScroll = 0
-				if len(m.vpnCountries) == 0 {
-					u.refreshVPNGatePool()
-				} else if !m.vpnMeasured {
-					u.probeVPNGateLatencyAsync()
-				}
+				// Opening the picker never refreshes the pool and never runs a
+				// TCP probe. Both actions are triggered only by their buttons.
+				u.loadVPNGateCacheOnly()
+			}
+			if which == "region" {
+				m.regionScroll = 0
+				u.regionEnsureSelectedVisible()
+			}
+			if which == "homenode" {
+				m.homeNodeScroll = 0
+			}
+			if which == "submgr" {
+				m.subMgrScroll = 0
 			}
 		}
 		u.debugLogf(fmt.Sprintf("action %s -> dropOpen=%q page=%q", id, m.dropOpen, m.page))
 		u.invalidate()
 	case id == "vpnrefresh":
 		u.refreshVPNGatePool(true)
+	case id == "vpnprobe":
+		u.runVPNProbe()
+	case id == "suburl":
+		m.dropOpen = ""
+		u.importSubscriptionURL()
+	case id == "subfile":
+		m.dropOpen = ""
+		u.importSubscriptionFile()
+	case id == "subclip":
+		m.dropOpen = ""
+		u.importSubscriptionClipboard()
+	case id == "subqr":
+		m.dropOpen = ""
+		u.importSubscriptionQR()
+	case id == "subsingle":
+		m.dropOpen = ""
+		u.importSingleProxy()
+	case id == "subrefresh":
+		m.dropOpen = ""
+		u.refreshSubscriptions()
+	case strings.HasPrefix(id, "connmode:"):
+		mode := strings.TrimPrefix(id, "connmode:")
+		m.dropOpen = ""
+		if mode != m.set.ConnMode && (mode == "warp" || mode == "subscription") {
+			m.set.ConnMode = mode
+			// The family gate depends on the mode (a subscription node carries
+			// its own v6 capability): re-clamp the live copy so it matches the
+			// normalized file saveSettings writes.
+			m.set.normalize()
+			m.pin = m.set.Pin
+			if err := saveSettings(m.set); err != nil {
+				u.addLog(tr("设置保存失败: ")+err.Error(), true)
+			}
+			label := tr("WARP 模式")
+			if mode == "subscription" {
+				label = tr("订阅模式")
+			}
+			u.addLog(tr("模式切换")+": "+label, false)
+			m.scroll = 0
+		}
+		u.invalidate()
+	case id == "submode":
+		u.toggleConnMode()
+	case id == "subnodes":
+		// The home-page pill in subscription mode is the front-node selector:
+		// the actual picking happens on the node page, which owns the grid.
+		u.gotoPage(pageNodes)
+	case id == "subdelay":
+		u.testSubscriptionDelays()
+	case id == "subauto":
+		m.dropOpen = ""
+		u.toggleSubAuto()
+	case strings.HasPrefix(id, "subpick:"):
+		m.dropOpen = ""
+		u.pickSubscriptionProxy(strings.TrimPrefix(id, "subpick:"))
+	case id == "subrefreshcur":
+		u.refreshCurrentSub()
+	case id == "submgr:import":
+		u.subMgrImport()
+	case strings.HasPrefix(id, "subswitch:"):
+		// "" is the "全部订阅" row, so an empty suffix is a real target.
+		u.switchSubscription(strings.TrimPrefix(id, "subswitch:"))
+	case strings.HasPrefix(id, "subedit:"):
+		u.editSubscription(strings.TrimPrefix(id, "subedit:"))
+	case strings.HasPrefix(id, "subdel:"):
+		u.deleteSubscription(strings.TrimPrefix(id, "subdel:"))
 	case strings.HasPrefix(id, "vpncountry:"):
 		cc := strings.TrimPrefix(id, "vpncountry:")
 		if strings.EqualFold(m.vpnExpanded, cc) {
@@ -1544,6 +2365,10 @@ func (u *natUI) action(id string) {
 				s.OpenVPNNode = nid
 				s.OpenVPNRegion = node.CountryShort
 			})
+			// Keep the node itself, not just its key: the next VPN Gate refresh
+			// may not carry this address, and a pin that cannot be looked up is
+			// a pin the connect silently replaces.
+			savePinnedRelay(node)
 			if m.connected && m.openvpn && !m.working && !m.connecting {
 				u.doSwitch()
 			}
@@ -1557,6 +2382,7 @@ func (u *natUI) action(id string) {
 				s.OpenVPNRegion = cc
 				s.OpenVPNNode = ""
 			})
+			clearPinnedRelay()
 			// The region shapes only the relay: a live OpenVPN session
 			// re-applies it by reconnecting.
 			if m.connected && m.openvpn && !m.working && !m.connecting {
@@ -1571,7 +2397,7 @@ func (u *natUI) action(id string) {
 			u.mutateSettings(func(s *clientSettings) { s.PsiphonRegion = cc })
 			// The region shapes only a Psiphon exit: like the exit switch, a
 			// live Psiphon session re-applies it by reconnecting.
-			if m.connected && m.psiphon && !protoChained(m.proto) && !m.working && !m.connecting {
+			if m.connected && m.psiphon && u.exitOK() && !m.working && !m.connecting {
 				u.doSwitch()
 			}
 		}
@@ -1583,8 +2409,12 @@ func (u *natUI) action(id string) {
 			u.invalidate()
 			return
 		}
-		if f != famV4 && !protoV6Capable(m.proto) {
-			u.addLog(trf("%s 不支持 IPv6：请先切换协议", protoDisplayName(m.proto)), true)
+		if f != famV4 && !u.familyV6OK() {
+			if m.psiphon || m.openvpn {
+				u.addLog(tr("叠加出口仅支持 IPv4：请先关闭出口"), true)
+			} else {
+				u.addLog(trf("%s 不支持 IPv6：请先切换协议", protoDisplayName(m.proto)), true)
+			}
 			u.invalidate()
 			return
 		}
@@ -1592,6 +2422,11 @@ func (u *natUI) action(id string) {
 			u.mutateSettings(func(s *clientSettings) { s.IPFamily = f })
 			// normalize drops a pinned node that belongs to the other family.
 			m.pin = m.set.Pin
+			u.invalidate()
+			if m.connected && !m.working && !m.connecting {
+				u.doSwitch()
+			}
+			return
 		}
 		u.invalidate()
 	case id == "copyip":
@@ -1632,6 +2467,13 @@ func (u *natUI) action(id string) {
 	case id == "core":
 		u.doCore()
 	case id == "rescannow":
+		// In subscription mode the refresh button belongs to the node list on
+		// screen: re-download the subscriptions. Sweeping WARP endpoints there
+		// refreshed a pool the mode never uses.
+		if u.m.set.ConnMode == "subscription" {
+			u.refreshSubscriptions()
+			return
+		}
 		u.reloadEndpoints(true)
 	case id == "logclear":
 		u.m.logs = nil
@@ -1668,6 +2510,20 @@ func (u *natUI) doConnect() {
 		u.controlStoppedDialog()
 		return
 	}
+	// TUN without admin cannot work, and the pipeline's own refusal is a single
+	// red line with no way forward. Offer the relaunch here instead, before any
+	// work starts — the connect button is the place a user actually hits this,
+	// so it is the place that has to answer "what do I do about it".
+	if m.set.CaptureMode == captureTun && !core.IsElevated() {
+		u.addLog(tr("TUN 模式需要管理员权限：请以管理员身份重新运行本程序"), true)
+		if u.offerTunElevation() {
+			return // this process is exiting; the elevated copy takes over
+		}
+		// Declined, or the successor never started. Connecting now would only
+		// reproduce the same refusal from the pipeline, so stop here and let
+		// the user pick 系统代理 or run the exe as administrator.
+		return
+	}
 	m.connecting = true
 	m.working = true
 	m.cancelling = false
@@ -1697,14 +2553,15 @@ func (u *natUI) connectAsync() {
 	// protocol's best going half-dead looks like "nothing connects").
 	o.pick = m.pin
 	// Psiphon / OpenVPN are orthogonal exit switches, never protocols, and are
-	// mutually exclusive: V2 wins when both somehow arrive set. Both need a
-	// plain WG/AWG/MASQUE underlay, so they are ignored for a chain.
+	// mutually exclusive: V2 wins when both somehow arrive set. In WARP mode
+	// they need a plain WG/AWG/MASQUE underlay; in subscription mode the
+	// imported node is the underlay, so the leftover proto must not veto them.
 	switch {
-	case m.openvpn && !protoChained(m.proto):
+	case m.openvpn && u.exitOK():
 		o.openvpnMode = true
 		o.openvpnRegion = m.set.OpenVPNRegion
 		o.openvpnNodePin = m.set.OpenVPNNode
-	case m.psiphon && !protoChained(m.proto):
+	case m.psiphon && u.exitOK():
 		o.psiphonMode = true
 	}
 	if m.proto == protoWWarp {
@@ -1720,15 +2577,103 @@ func (u *natUI) connectAsync() {
 	// once the core dies (EOF) or the window does (ctx).
 	pr, pw := io.Pipe()
 	o.coreLog = pw
+	// mihomo treats a failed TUN inbound as non-fatal: it logs the error and
+	// keeps serving the mixed port, so WaitReady and the tunnel verification
+	// both pass while the host has no capture at all. Record the line so the
+	// connect result can say "TUN failed" instead of a bare "connected".
+	var tunMu sync.Mutex
+	var tunErr string
+	o.coreTap = func(line string) {
+		if strings.Contains(line, "Start TUN listening error") || strings.Contains(line, "configure tun interface") {
+			tunMu.Lock()
+			tunErr = line
+			tunMu.Unlock()
+		}
+	}
+	// A busy session makes the core emit thousands of lines a minute. Posting
+	// one u.sync per line blocked the reader on the UI thread and buried the
+	// repaint queue — the "after a while the window stops responding" report.
+	// Lines are queued instead and flushed in batches; a full queue DROPS rather
+	// than blocks, because blocking here would back up into the core's stdout
+	// and stall the tunnel itself.
+	type coreLine struct {
+		lv  int
+		msg string
+	}
+	lines := make(chan coreLine, 1024)
+	dropped := 0
 	go func() {
+		t := time.NewTicker(150 * time.Millisecond)
+		defer t.Stop()
+		batch := make([]coreLine, 0, 64)
+		flush := func() {
+			if len(batch) == 0 {
+				return
+			}
+			out := batch
+			batch = make([]coreLine, 0, 64)
+			u.sync(func() {
+				for _, l := range out {
+					u.addLogFull(l.msg, l.lv, true)
+				}
+				u.invalidate()
+			})
+		}
+		for {
+			select {
+			case <-u.ctx.Done():
+				return
+			case l, ok := <-lines:
+				if !ok {
+					flush()
+					return
+				}
+				batch = append(batch, l)
+				if len(batch) >= 64 {
+					flush()
+				}
+			case <-t.C:
+				flush()
+			}
+		}
+	}()
+	go func() {
+		// The panel trims at 3000 core lines and drops on a full queue; a
+		// failure that happened early is exactly the one that disappears. Keep
+		// a complete per-session copy in core.log (rotated at 20 MB) so a
+		// report can be diagnosed without reproducing it.
+		var coreLog *os.File
+		if home, herr := appDir(); herr == nil {
+			coreLog = openCoreLog(filepath.Join(home, "core.log"))
+		}
+		if coreLog != nil {
+			defer coreLog.Close()
+			fmt.Fprintf(coreLog, "\n===== %s preset=%s =====\n", time.Now().Format("2006-01-02 15:04:05"), o.proxyMode)
+		}
 		sc := bufio.NewScanner(pr)
 		// Closing the read end unblocks the exec copier once the scanner exits
 		// (window closed), so the pipe can never wedge the child's stdout.
 		defer pr.Close()
+		defer close(lines)
 		for sc.Scan() {
 			line := strings.TrimSpace(sc.Text())
 			if line == "" {
 				continue
+			}
+			if coreLog != nil {
+				_, _ = coreLog.WriteString(line + "\n")
+			}
+			// The panel is in-memory only. A core that refuses its config (a
+			// truncated geosite.dat, a TUN adapter that cannot be created)
+			// writes the reason to stderr and nothing else records it, which is
+			// why "TUN does not start" had no diagnosable log. Mirror errors and
+			// fatals into xehn.log; ordinary connection chatter stays in the
+			// panel.
+			if strings.Contains(line, "level=error") || strings.Contains(line, "level=fatal") {
+				log.Printf("[core] %s", line)
+			}
+			if o.coreTap != nil {
+				o.coreTap(line)
 			}
 			select {
 			case <-u.ctx.Done():
@@ -1736,13 +2681,26 @@ func (u *natUI) connectAsync() {
 			default:
 			}
 			lv, msg := parseCoreLine(line)
-			u.sync(func() { u.addLogFull(msg, lv, true) })
+			select {
+			case lines <- coreLine{lv: lv, msg: msg}:
+			default:
+				dropped++
+				if dropped == 1 || dropped%2000 == 0 {
+					n := dropped
+					u.sync(func() {
+						u.addLog(trf("核心日志过多，已丢弃 %d 行（连接不受影响）", n), false)
+					})
+				}
+			}
 		}
 	}()
 	go func() {
 		connectStage = u.connectStageHook
 		defer func() { connectStage = nil }()
 		err := runConnectCmd(ctx, o)
+		tunMu.Lock()
+		te := tunErr
+		tunMu.Unlock()
 		_ = pw.Close()
 		cancel()
 		u.sync(func() {
@@ -1782,10 +2740,17 @@ func (u *natUI) connectAsync() {
 				u.addLog(err.Error(), true)
 			} else {
 				u.addLog("已连接", false)
+				if te != "" && o.tunMode {
+					u.addLog(tr("TUN 网卡创建失败，本次连接不会接管系统流量：")+te, true)
+				}
+				// A new session starts with a clean slate: any "proxy lost" note
+				// from a previous run describes a session that no longer exists.
+				u.m.proxyLost = false
+				clearProxyLost()
+				// No automatic pool refresh after connecting: the user decides
+				// when to refresh via the button in the region picker.
 				if u.m.openvpn {
-					// The connect refreshed and saved the pool; reload it so the
-					// region dropdown offers the countries it just proved live.
-					u.refreshVPNGatePool()
+					u.loadVPNGateCacheOnly()
 				}
 			}
 			u.applyEndpoints(proto)
@@ -1834,6 +2799,10 @@ func (u *natUI) doDisconnect() {
 			u.m.connecting = false
 			u.m.working = false
 			u.m.connected = false
+			// The session this note described is over; leaving it behind would
+			// make the next launch read a stale warning.
+			u.m.proxyLost = false
+			clearProxyLost()
 			if err != nil {
 				u.addLog(err.Error(), true)
 			} else {
@@ -1869,8 +2838,30 @@ func (u *natUI) doSwitch() {
 	u.invalidate()
 }
 
+// reconnectForPreset re-renders the core config after a routing change. It is
+// doSwitch without the "switching protocol" wording, because a preset change
+// needs the same disconnect-then-connect sequence but is not a protocol change.
+func (u *natUI) reconnectForPreset() {
+	m := u.m
+	if m.working || m.connecting {
+		return
+	}
+	m.connecting = true
+	m.working = true
+	u.addLog(tr("分流预设已更改：断开当前连接并重连…"), false)
+	go func() {
+		_ = runDisconnectCmd(u.ctx, options{mixedPort: core.DefaultMixedPort})
+		u.sync(func() { u.connectAsync() })
+	}()
+	u.invalidate()
+}
+
 func (u *natUI) doCore() {
 	if u.m.coreBusy {
+		return
+	}
+	if u.m.connected || u.m.working || u.m.connecting {
+		u.addLog(tr("升级内核前请先断开连接"), true)
 		return
 	}
 	dir, err := coreDir()
@@ -1879,27 +2870,167 @@ func (u *natUI) doCore() {
 		return
 	}
 	u.m.coreBusy = true
-	u.addLog("下载/检查 Clash 核心…", false)
+	u.addLog(tr("检查内核更新…"), false)
+	u.invalidate()
 	go func() {
-		_, err := core.EnsureBinary(dir, "")
+		oldVer, newVer, uerr := core.UpgradeBinary(u.ctx, dir, func(line string) {
+			u.sync(func() { u.addLog(line, false) })
+		})
 		u.sync(func() {
 			u.m.coreBusy = false
-			if err != nil {
-				u.addLog("核心失败: "+err.Error(), true)
-			} else {
-				u.addLog("核心已就绪", false)
+			switch {
+			case uerr != nil:
+				u.addLog(tr("内核升级失败: ")+uerr.Error(), true)
+			case oldVer == newVer:
+				u.addLog(trf("内核已是最新（%s）", orEmpty(newVer, tr("未知"))), false)
+			default:
+				u.addLog(trf("内核已升级：%s → %s", orEmpty(oldVer, tr("未知")), newVer), false)
 			}
 			u.refreshCoreCard(dir)
 			u.invalidate()
 		})
-		if err == nil {
+		if uerr == nil {
 			// The binary may have been replaced at the same path: drop the
 			// cached probe result and re-ask the new core what it supports.
 			resetCoreCapabilityCache()
 			go u.probeCore()
 		}
 	}()
-	u.invalidate()
+}
+
+// startGeoAutoUpdate runs the periodic ruleset refresh in the background.
+//
+// The check asks the publisher for its current revision with a HEAD request and
+// only downloads when that differs from what is installed, so the usual launch
+// pays two headers and nothing else. It is deliberately silent unless something
+// changed: a log line every three days saying "no update" trains the user to
+// ignore the panel, while a line saying "更新了 4.1 MB" tells them why the split
+// got better.
+//
+// Ordering matters. The first pass waits for startup to settle — probing the
+// core and checking for a client update already run then — and every later pass
+// waits a full interval. A check that fails leaves the databases untouched and
+// simply returns; the next interval tries again.
+func (u *natUI) startGeoAutoUpdate() {
+	if !geoDataReady() {
+		// Bootstrap is the user's click (or the first 绕过大陆 selection). An
+		// automatic 13 MB download on a fresh install would race that and
+		// double-fetch; also there is nothing to keep fresh yet.
+		return
+	}
+	go func() {
+		// Parse the databases before anything else. A truncated geoip.metadb
+		// passes the size check and then matches nothing, so the split keeps
+		// "working" for domains while every mainland IP takes the exit — and the
+		// country tile has nothing to show. Repairing it here (rather than
+		// leaving it to the next manual 更新规则) is what makes a bad download
+		// self-healing instead of a support ticket.
+		dir, derr := coreDir()
+		if derr == nil {
+			validateGeoOnStart()
+			if !geoIPTrusted.Load() {
+				u.sync(func() { u.addLog(tr("规则数据损坏，正在自动修复…"), true) })
+				if _, rerr := core.EnsureGeoDataFreshVia(u.ctx, dir, true, geoProxyAddr(), func(line string) {
+					u.sync(func() { u.addLog(line, false) })
+				}); rerr != nil {
+					u.sync(func() {
+						u.addLog(tr("规则自动修复失败，本次分流只用域名规则: ")+rerr.Error(), true)
+						if errors.Is(rerr, core.ErrGeoNoRoute) {
+							u.confirm(tr("规则数据下载失败"), tr(geoNeedConnectionHint))
+						}
+					})
+				} else {
+					validateGeoOnStart()
+					if geoIPTrusted.Load() {
+						u.sync(func() {
+							u.addLog(tr("规则数据已修复"), false)
+							if u.m.connected && !u.m.working && !u.m.connecting {
+								u.reconnectForPreset()
+							}
+						})
+					}
+				}
+			}
+		}
+		// Let the connect path and the other startup probes take the network
+		// first. This is not on any user-visible critical path.
+		select {
+		case <-u.ctx.Done():
+			return
+		case <-time.After(2 * time.Minute):
+		}
+		for {
+			dir, derr := coreDir()
+			if derr != nil {
+				return
+			}
+			if core.GeoAutoCheckDue(dir) {
+				// Never swap the databases out from under a live session.
+				//
+				// mihomo loads geosite/geoip into memory (memconservative) and
+				// keeps them for the life of the process; replacing the files
+				// underneath it is what produced the "connected, then the data
+				// plane blips and reconnects itself" report at 03:50 on 1.1.56 —
+				// the refresh landed at 03:46 while the session was up. Checking
+				// is free; the install waits for a moment when nothing is
+				// reading them.
+				busy := false
+				u.sync(func() { busy = u.m.connected || u.m.working || u.m.connecting })
+				if busy {
+					u.sync(func() { u.addLog(tr("规则自动更新：会话进行中，本次只检查不替换"), false) })
+				} else {
+					changed, uerr := core.EnsureGeoDataFreshVia(u.ctx, dir, false, geoProxyAddr(), func(line string) {
+						// Only the lines that mean "something happened" reach the
+						// panel; the per-file progress lines would bury them.
+						if strings.Contains(line, "完成") || strings.Contains(line, "已是最新") ||
+							strings.Contains(line, "检查失败") {
+							u.sync(func() { u.addLog(line, false) })
+						}
+					})
+					if uerr != nil && u.ctx.Err() == nil {
+						u.sync(func() {
+							u.addLog(tr("规则自动更新失败，保留现有数据: ")+uerr.Error(), true)
+							if errors.Is(uerr, core.ErrGeoNoRoute) {
+								u.confirm(tr("规则数据下载失败"), tr(geoNeedConnectionHint))
+							}
+						})
+					}
+					if changed && u.ctx.Err() == nil {
+						// A preset change only reaches the core on reconnect, and
+						// the new ruleset is exactly what the split relies on.
+						u.sync(func() {
+							u.addLog(tr("分流规则已更新，重连后生效"), false)
+						})
+					}
+				}
+			}
+			select {
+			case <-u.ctx.Done():
+				return
+			case <-time.After(core.GeoAutoCheckInterval):
+			}
+		}
+	}()
+}
+
+const coreLogMaxBytes = 20 << 20
+
+// openCoreLog appends to core.log, rotating once it passes 20 MB. One previous
+// file is kept as core.log.1. The panel is the live view; this is the evidence
+// file that survives the panel's trim and the app's exit.
+func openCoreLog(path string) *os.File {
+	if path == "" {
+		return nil
+	}
+	if fi, err := os.Stat(path); err == nil && fi.Size() > coreLogMaxBytes {
+		_ = os.Remove(path + ".1")
+		_ = os.Rename(path, path+".1")
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil
+	}
+	return f
 }
 
 func (u *natUI) refreshCoreCard(dir string) {
@@ -1955,6 +3086,17 @@ func (u *natUI) onDown(x, y int) {
 			u.beginScrollDrag(y)
 			return
 		}
+		if s.id == "log:scrollbar" {
+			u.beginLogDrag(y)
+			return
+		}
+		u.action(s.id)
+		return
+	}
+	// A disabled row still owns its clicks when it is one of the two exit
+	// switches. Silence there reads as "the app is broken" rather than "this
+	// combination is not allowed": the action handler explains why.
+	if s, ok := u.hit(x, y); ok && !s.enabled && exitToggleID(s.id) {
 		u.action(s.id)
 	}
 }
@@ -1970,7 +3112,15 @@ func (u *natUI) clickDebug(x, y int) {
 	if ok {
 		id = s.id
 	}
-	u.debugLogf(fmt.Sprintf("down %d,%d -> %s", x, y, id))
+	u.debugLogf(fmt.Sprintf("down %d,%d -> %s (k=%.3f dw=%.1f dh=%.1f spots=%d)", x, y, id, u.k, u.dw, u.dh, len(u.sp)))
+	// Dump the toolbar/manager regions so a harness click that lands on
+	// "<none>" can be matched against the rect the painter actually published.
+	for _, sp := range u.sp {
+		if strings.HasPrefix(sp.id, "drop:") || strings.HasPrefix(sp.id, "sub") ||
+			strings.HasPrefix(sp.id, "rescan") || strings.HasPrefix(sp.id, "nodesearch") {
+			u.debugLogf(fmt.Sprintf("  %s rect=(%d,%d %dx%d)", sp.id, sp.r.X, sp.r.Y, sp.r.Width, sp.r.Height))
+		}
+	}
 }
 
 // debugLogf appends one line to the harness debug log (env-gated).
@@ -1996,20 +3146,43 @@ func (u *natUI) dropSpotOpen(id string) bool {
 	case "vpnregion":
 		return id == "drop:vpnregion" || strings.HasPrefix(id, "pickvpnregion:") ||
 			strings.HasPrefix(id, "vpncountry:") || strings.HasPrefix(id, "pickvpnnode:") ||
-			id == "vpnrefresh"
+			id == "vpnrefresh" || id == "vpnprobe"
 	case "proto":
 		return id == "drop:proto" || strings.HasPrefix(id, "proto:")
+	case "homenode":
+		return id == "drop:homenode" || strings.HasPrefix(id, "subpick:") ||
+			id == "subauto" || id == "subnodes"
 	case "family":
 		return id == "drop:family" || strings.HasPrefix(id, "pickfamily:")
 	case "preset":
 		return id == "drop:preset" || strings.HasPrefix(id, "pickpreset:")
+	case "capture":
+		return id == "drop:capture" || strings.HasPrefix(id, "pickcapture:")
+	case "connmode":
+		return id == "drop:connmode" || strings.HasPrefix(id, "connmode:")
+	case "addmenu":
+		return id == "drop:addmenu" || id == "suburl" || id == "subsingle" ||
+			id == "subclip" || id == "subfile" || id == "subqr" || id == "subrefresh"
+	case "submgr":
+		return id == "drop:submgr" || id == "submgr:import" ||
+			strings.HasPrefix(id, "subswitch:") ||
+			strings.HasPrefix(id, "subedit:") ||
+			strings.HasPrefix(id, "subdel:")
 	}
 	return false
 }
 
 func (u *natUI) onMove(x, y int, b walk.MouseButton) {
-	// Dragging the scrollbar owns the pointer until the button is released:
-	// walk reports the held button on every move, so no MouseUp hook is needed.
+	// Dragging a scrollbar owns the pointer until the button is released: walk
+	// reports the held button on every move, so no MouseUp hook is needed.
+	if u.logDrag {
+		if b == 0 {
+			u.logDrag = false
+		} else {
+			u.dragLogTo(y)
+			return
+		}
+	}
 	if u.scrollDrag {
 		if b == 0 {
 			u.scrollDrag = false
@@ -2056,6 +3229,57 @@ func (u *natUI) onWheel(x, y int, b walk.MouseButton) {
 		u.invalidate()
 		return
 	}
+	// The Psiphon region popup scrolls its own list: the live egress set can
+	// expose far more countries than fit between the field and the frame.
+	if u.m.dropOpen == "region" {
+		max := 1 + len(currentPsiphonRegions()) - regionPopupRows
+		if max < 0 {
+			max = 0
+		}
+		u.m.regionScroll -= delta / 40
+		if u.m.regionScroll < 0 {
+			u.m.regionScroll = 0
+		}
+		if u.m.regionScroll > max {
+			u.m.regionScroll = max
+		}
+		u.invalidate()
+		return
+	}
+	// The home node dropdown scrolls its own latency-sorted list when it is
+	// taller than the rows that fit between the pill and the frame.
+	if u.m.dropOpen == "homenode" {
+		max := len(u.homeNodeRows()) - u.homeNodeVisible()
+		if max < 0 {
+			max = 0
+		}
+		u.m.homeNodeScroll -= delta / 40
+		if u.m.homeNodeScroll < 0 {
+			u.m.homeNodeScroll = 0
+		}
+		if u.m.homeNodeScroll > max {
+			u.m.homeNodeScroll = max
+		}
+		u.invalidate()
+		return
+	}
+	// The subscription manager scrolls its own source list when there are more
+	// sources than the fixed-height popup can show.
+	if u.m.dropOpen == "submgr" {
+		max := len(u.m.set.SubSources) - subMgrMaxRows
+		if max < 0 {
+			max = 0
+		}
+		u.m.subMgrScroll -= delta / 40
+		if u.m.subMgrScroll < 0 {
+			u.m.subMgrScroll = 0
+		}
+		if u.m.subMgrScroll > max {
+			u.m.subMgrScroll = max
+		}
+		u.invalidate()
+		return
+	}
 	if u.m.page == pageLogs && u.m.logTab == "run" {
 		rows := u.m.logVisibleRows
 		if rows < 1 {
@@ -2065,7 +3289,11 @@ func (u *natUI) onWheel(x, y int, b walk.MouseButton) {
 		if max < 0 {
 			max = 0
 		}
-		u.m.logScroll -= delta / 40
+		// logScroll counts UP from the newest line (0 = follow the live bottom),
+		// the opposite of the top-down offsets the other pages use, so the wheel
+		// sign is flipped here: wheel down heads toward the newest, wheel up
+		// toward older history.
+		u.m.logScroll += delta / 40
 		if u.m.logScroll < 0 {
 			u.m.logScroll = 0
 		}
@@ -2081,19 +3309,20 @@ func (u *natUI) onWheel(x, y int, b walk.MouseButton) {
 		u.invalidate()
 		return
 	}
-	if u.m.page != pageNodes || u.m.nodeVisibleRows == 0 || y < u.sy(shellBodyY+52) {
+	if u.m.page != pageNodes || y < u.sy(shellBodyY) {
 		return
 	}
-	max := len(u.visibleNodeRows()) - u.m.nodeVisibleRows
-	if max < 0 {
-		max = 0
+	// Both modes now render one row table; paintModeTable publishes the visible
+	// row count and the largest scroll offset for whichever mode is active.
+	if u.m.subVisibleRows == 0 {
+		return
 	}
 	u.m.scroll -= delta / 40
 	if u.m.scroll < 0 {
 		u.m.scroll = 0
 	}
-	if u.m.scroll > max {
-		u.m.scroll = max
+	if u.m.scroll > u.m.subMaxScroll {
+		u.m.scroll = u.m.subMaxScroll
 	}
 	u.invalidate()
 }
@@ -2107,9 +3336,13 @@ func (u *natUI) onWheel(x, y int, b walk.MouseButton) {
 var paintPanics int
 
 func (u *natUI) paint(c *walk.Canvas, _ walk.Rectangle) (err error) {
-	// A paint bug used to end the process: the panic unwinds through walk's
-	// window procedure, and a windowsgui binary simply disappears with the log
-	// saying nothing. One frame is not worth losing the session over.
+	// Hit regions are rebuilt every frame. Publishing a half-built map was
+	// fatal: the old code cleared u.sp first, so any panic or early return left
+	// a black window with ZERO clickable spots — "全黑后怎么点都没反应" was
+	// permanent. Build into a scratch slice and publish only a complete frame.
+	prevSpots := u.sp
+	u.sp = make([]spot, 0, len(prevSpots))
+	frameOK := false
 	defer func() {
 		if rec := recover(); rec != nil {
 			paintPanics++
@@ -2117,6 +3350,13 @@ func (u *natUI) paint(c *walk.Canvas, _ walk.Rectangle) (err error) {
 				u.appendLog(fmt.Sprintf("界面绘制异常（已跳过该帧）: %v", rec), 2, false, false)
 			}
 			err = nil
+		}
+		if !frameOK {
+			u.sp = prevSpots
+			// Ask for one more frame, but never spin forever on a permanent bug.
+			if paintPanics <= 12 {
+				u.sync(func() { u.invalidate() })
+			}
 		}
 	}()
 	b := u.mw.ClientBoundsPixels()
@@ -2130,44 +3370,61 @@ func (u *natUI) paint(c *walk.Canvas, _ walk.Rectangle) (err error) {
 	if pxH < 10 {
 		pxH = 700 + capH
 	}
-	// One scale for both axes, and the leftover space distributed as equal
-	// margins. Scaling width and height independently (or top-left anchoring a
-	// uniformly scaled grid) is what makes a maximised window look stretched or
-	// lopsided; this keeps every gap, radius and glyph in the ratio it was
-	// designed with.
-	u.k = math.Min(float64(pxW)/1080.0, float64(pxH)/(700.0+capH))
-	if u.k <= 0 {
-		u.k = 1
-	}
-	// The grid is pinned to the left edge (a sidebar that floats away from the
-	// window edge looks broken) and centred vertically, where the leftover shows
-	// up as canvas either way. Horizontally it *grows*: dw is how many design
-	// units fit across the window, so maximising widens the cards instead of
-	// leaving a blank strip on the right.
-	u.ox = 0
-	u.oy = int((float64(pxH)-(700.0+capH)*u.k)/2 + 0.5)
-	u.dw = float64(pxW) / u.k
-	if u.dw < 1080 {
-		u.dw = 1080
-	}
-	// Type follows the window, not the display: k already carries the DPI.
+	// Adaptive engine: k is the display DPI alone, so a logical pixel is a
+	// physical pixel at 100% and twice that at 200%. dw/dh are the logical
+	// client size the breakpoints lay out against; nothing letterboxes.
 	dpi := c.DPI()
 	if dpi <= 0 {
 		dpi = 96
 	}
-	u.scaleFonts(u.k * 96.0 / float64(dpi))
-	u.sp = u.sp[:0]
-
-	if err := c.FillRectanglePixels(u.brush(th.window), walk.Rectangle{X: 0, Y: 0, Width: b.Width, Height: b.Height}); err != nil {
-		return err
+	u.k = float64(dpi) / 96.0
+	u.ox = 0
+	u.oy = 0
+	// The page-transition offset is transient: clear it before the wallpaper and
+	// sidebar paint so only paintShell's page body ever moves.
+	u.ax, u.ay = 0, 0
+	u.winW = float64(pxW) / u.k
+	u.dw = u.winW
+	u.dh = float64(pxH)/u.k - capH
+	// Every page is authored on a fixed 700-tall grid. When the window is
+	// shorter than that, shrink the whole page to fit instead of clipping.
+	// The factor stays in u.k after paint, so hit-testing matches the frame the
+	// user sees. Home shares the same factor: its sidebar, type and content
+	// must stay the same size as the other pages at the same window size.
+	if u.dh < 700 {
+		u.k *= u.dh / 700
+		u.dw = float64(pxW) / u.k
+		u.dh = float64(pxH)/u.k - capH
 	}
-	u.paintWallpaper(c, b.Width, b.Height)
+	// Type follows the window, not the display: k already carries the DPI, so
+	// dividing it out leaves the pure zoom the font ramp must follow.
+	u.scaleFonts(u.k * 96.0 / float64(dpi))
+
+	// One background brush per frame, always disposed. The old code passed
+	// u.brush() straight into FillRectanglePixels: that handle was never freed
+	// (measured leak ≈ 3.3 GDI objects/second), and any failure returned early
+	// BEFORE wallpaper/shell were drawn. On Windows 11 26H2 a transient GDI or
+	// DPI condition therefore produced a permanently black, unclickable window.
+	// Use the sanitised size too: a 0x0 client bounds rectangle can be valid
+	// during a DPI/resize transition and must not abort the whole frame.
+	if bg := u.brush(th.window); bg != nil {
+		if ferr := c.FillRectanglePixels(bg, walk.Rectangle{X: 0, Y: 0, Width: pxW, Height: pxH}); ferr != nil && paintPanics == 0 {
+			u.appendLog("背景绘制失败（已继续绘制界面）: "+ferr.Error(), 2, false, false)
+		}
+		bg.Dispose()
+	}
+	u.paintWallpaper(c, pxW, pxH)
 	u.paintShell(c)
+	frameOK = true
 	return nil
 }
 
 func (u *natUI) measure(c *walk.Canvas, s string, f *walk.Font) int {
-	b, _, _ := c.MeasureTextPixels(s, f, walk.Rectangle{X: 0, Y: 0, Width: 10000, Height: 200}, walk.TextSingleLine|walk.TextNoPrefix)
+	// TextCalcRect (DT_CALCRECT) is required: walk's MeasureTextPixels draws into
+	// a metafile without it, so DrawTextEx leaves the rect at the proposed width
+	// (10000) instead of shrinking it to the text. Without the flag every
+	// measured width came back 10000, throwing centred brand text off-screen.
+	b, _, _ := c.MeasureTextPixels(s, f, walk.Rectangle{X: 0, Y: 0, Width: 10000, Height: 200}, walk.TextSingleLine|walk.TextNoPrefix|walk.TextCalcRect)
 	return b.Width
 }
 
@@ -2255,11 +3512,36 @@ func fetchLocalProbe() (ip, cc, city string, err error) {
 
 // localProbeClients is the transport set for the idle-state geo probe: direct
 // (with env-proxy support) plus the WinINET system proxy when one is enabled.
+// Probe transports are cached per proxy URL. Building a fresh http.Transport on
+// every poll leaked one connection pool every 2 seconds: the old transport's
+// idle connections and its reader goroutines are never collected, which showed
+// up as ~45 handles and ~2.5MB per minute of working set while connected —
+// the "memory keeps climbing" report. A cached client also reuses the TCP+TLS
+// connection, so the probe itself gets cheaper.
+var (
+	probeClientMu sync.Mutex
+	probeClients  = map[string]*http.Client{}
+)
+
+func probeClientFor(proxyURL string) *http.Client {
+	probeClientMu.Lock()
+	defer probeClientMu.Unlock()
+	if c, ok := probeClients[proxyURL]; ok {
+		return c
+	}
+	t := &http.Transport{Proxy: http.ProxyFromEnvironment}
+	if proxyURL != "" {
+		if pu, err := url.Parse(proxyURL); err == nil {
+			t.Proxy = http.ProxyURL(pu)
+		}
+	}
+	c := &http.Client{Timeout: 6 * time.Second, Transport: t}
+	probeClients[proxyURL] = c
+	return c
+}
+
 func localProbeClients() []*http.Client {
-	clients := []*http.Client{{
-		Timeout:   6 * time.Second,
-		Transport: &http.Transport{Proxy: http.ProxyFromEnvironment},
-	}}
+	clients := []*http.Client{probeClientFor("")}
 	k, err := registry.OpenKey(registry.CURRENT_USER,
 		`Software\Microsoft\Windows\CurrentVersion\Internet Settings`, registry.QUERY_VALUE)
 	if err == nil {
@@ -2270,12 +3552,7 @@ func localProbeClients() []*http.Client {
 			if !strings.Contains(srv, "://") {
 				srv = "http://" + srv
 			}
-			if pu, perr := url.Parse(srv); perr == nil {
-				clients = append(clients, &http.Client{
-					Timeout:   6 * time.Second,
-					Transport: &http.Transport{Proxy: http.ProxyURL(pu)},
-				})
-			}
+			clients = append(clients, probeClientFor(srv))
 		}
 	}
 	return clients
@@ -2284,8 +3561,19 @@ func localProbeClients() []*http.Client {
 // directLatency times a plain TCP handshake: the idle-state stand-in for the
 // tunnel delay the status loop measures through mihomo. AliDNS first (it
 // answers where international anycast is filtered), then 1.1.1.1.
+//
+// It must NOT probe 223.5.5.5:443. That address is what dnsGuardDoHBlockRules
+// REJECTs so a browser cannot silently upgrade the host resolver to DoH — and
+// "idle" includes the whole window between clicking connect and the tunnel
+// verifying, because st.Connected stays false until then. The result was our
+// own status probe hitting our own block rule: `198.18.0.1 --> 223.5.5.5:443
+// ... using REJECT` once every two seconds for the length of every TUN
+// connect (measured 1.1.61: 14:04:33, :35, :37, :39, :41), then stopping the
+// moment the session went live. The secondary address is the same anycast
+// service, is already allowed DIRECT for our own DoH, and is not on the block
+// list, so the probe measures something instead of arguing with a firewall.
 func directLatency() int64 {
-	for _, addr := range []string{"223.5.5.5:443", "1.1.1.1:443"} {
+	for _, addr := range []string{"223.6.6.6:443", "1.1.1.1:443"} {
 		start := time.Now()
 		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
 		if err != nil {
@@ -2299,7 +3587,87 @@ func directLatency() int64 {
 
 // localLanIP returns the machine's LAN address (UDP connect does not send a
 // packet, it just resolves the outbound route).
+// virtualAdapterMarkers are name fragments of adapters that exist only inside
+// this machine: Docker/WSL/Hyper-V vEthernet, VMware, VirtualBox, VPN taps. A
+// phone on the same Wi-Fi cannot route to any of them, so picking one makes
+// "LAN sharing" look broken while the port really is listening on 0.0.0.0.
+var virtualAdapterMarkers = []string{
+	"vethernet", "virtual", "vmware", "virtualbox", "hyper-v", "docker",
+	"wsl", "loopback", "tap-", "tun", "tailscale", "zerotier", "wireguard",
+	"clash", "mihomo", "npcap", "vpn", "teredo", "isatap", "6to4",
+}
+
+func isVirtualAdapterName(name string) bool {
+	low := strings.ToLower(name)
+	for _, m := range virtualAdapterMarkers {
+		if strings.Contains(low, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// lanScore ranks an IPv4 address as "what another device on this network should
+// dial". 192.168/16 is the home-router default and wins; 10/8 is the corporate
+// equivalent; 172.16/12 is deliberately last because Docker and WSL both live
+// there and a stale container network otherwise wins over the real adapter.
+func lanScore(ip net.IP) int {
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return -1
+	}
+	switch {
+	case ip4[0] == 192 && ip4[1] == 168:
+		return 100
+	case ip4[0] == 10:
+		return 90
+	case ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31:
+		return 10
+	case ip4[0] == 169 && ip4[1] == 254:
+		return -1 // APIPA: no DHCP lease, useless
+	default:
+		return 50
+	}
+}
+
+// localLanIP returns the address other devices on the same network should use.
+//
+// The UDP-dial trick alone is not enough: with Docker, WSL or Hyper-V installed
+// the kernel may answer with a vEthernet address (172.17.x.x) that no phone can
+// reach. That is exactly how "the port is listening but the phone cannot
+// connect" happens, and it also put a 172.x address on the home page where the
+// user expects their real 192.168.x one.
 func localLanIP() string {
+	best, bestScore := "", -1
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, ifi := range ifaces {
+			if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+			if isVirtualAdapterName(ifi.Name) {
+				continue
+			}
+			addrs, aerr := ifi.Addrs()
+			if aerr != nil {
+				continue
+			}
+			for _, a := range addrs {
+				ipn, ok := a.(*net.IPNet)
+				if !ok || !ipn.IP.IsGlobalUnicast() || ipn.IP.IsLinkLocalUnicast() {
+					continue
+				}
+				if s := lanScore(ipn.IP); s > bestScore {
+					best, bestScore = ipn.IP.To4().String(), s
+				}
+			}
+		}
+	}
+	if best != "" {
+		return best
+	}
+	// No physical adapter answered: fall back to whatever route the kernel
+	// would take, so a machine with only a virtual adapter still shows
+	// something rather than an empty tile.
 	conn, err := net.DialTimeout("udp", "8.8.8.8:80", time.Second)
 	if err != nil {
 		return ""
@@ -2334,30 +3702,6 @@ var (
 	regionCC   string
 )
 
-func osRegionCC() string {
-	regionOnce.Do(func() {
-		k32 := windows.NewLazySystemDLL("kernel32.dll")
-		proc := k32.NewProc("GetUserDefaultGeoName")
-		if err := proc.Find(); err != nil {
-			return
-		}
-		buf := make([]uint16, 32)
-		n, _, _ := proc.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
-		if int32(n) <= 0 {
-			return
-		}
-		name := windows.UTF16ToString(buf)
-		// "CN", or occasionally "CN|China": only the code is of interest.
-		if i := strings.IndexAny(name, "|,"); i > 0 {
-			name = name[:i]
-		}
-		if len(name) == 2 {
-			regionCC = strings.ToUpper(name)
-		}
-	})
-	return regionCC
-}
-
 // displayGeo is the country/city pair under the IP: exit geo when connected,
 // the machine's public-IP geo while idle. An OpenVPN session prefers the relay
 // node's own country over the stored one: the node is what the user picked and
@@ -2370,7 +3714,27 @@ func (u *natUI) displayGeo() (cc, city string) {
 				return ncc, u.m.status.NodeCity
 			}
 		}
-		return u.m.status.Country, u.m.status.NodeCity
+		if c := u.m.status.Country; c != "" {
+			return c, u.m.status.NodeCity
+		}
+		// Subscription mode: the exit is frequently a Cloudflare anycast
+		// address (104.28.x.x), and every country source can fail at once —
+		// cdn-cgi/trace is not reachable through that node, ipify/ip-api are
+		// blocked. The imported node already advertises its own country code
+		// (🇭🇰 HK-trojan 3 → HK); showing that beats a "—" tile on a session
+		// that is plainly working.
+		if u.m.set.ConnMode == "subscription" && u.m.status.Endpoint != "" {
+			for i := range u.m.set.CustomProxies {
+				p := &u.m.set.CustomProxies[i]
+				if p.Name == u.m.status.Endpoint {
+					if pcc := strings.ToUpper(strings.TrimSpace(p.CC)); pcc != "" {
+						return pcc, u.m.status.NodeCity
+					}
+					break
+				}
+			}
+		}
+		return "", u.m.status.NodeCity
 	}
 	return u.m.localCC, u.m.localCity
 }
@@ -2628,16 +3992,6 @@ var coloCountry = map[string]string{
 	"MSQ": "BY",
 }
 
-// coloFlag resolves a colo or country label to an ISO alpha-2 code for the
-// flag painter. Two-letter values (the trace probe's country) pass through.
-func coloFlag(v string) string {
-	v = strings.ToUpper(strings.TrimSpace(v))
-	if len(v) == 2 {
-		return v
-	}
-	return coloCountry[v]
-}
-
 func orDash(s string) string {
 	if s == "" {
 		return "—"
@@ -2657,15 +4011,4 @@ func sizeText(b int64) string {
 		return strconv.FormatFloat(float64(b)/(1<<20), 'f', 1, 64) + " MB"
 	}
 	return strconv.FormatInt(b/1024, 10) + " KB"
-}
-
-func avgSamples(v []int64) float64 {
-	if len(v) == 0 {
-		return 0
-	}
-	var s int64
-	for _, x := range v {
-		s += x
-	}
-	return float64(s) / float64(len(v))
 }
